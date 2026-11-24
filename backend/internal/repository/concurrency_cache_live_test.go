@@ -71,3 +71,37 @@ func TestLiveLeaseExpiresWithoutRefresh(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, refreshed)
 }
+
+func TestAccountRuntimeWindow(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	cache := NewConcurrencyCache(client, 15, 900)
+	live := cache.(service.LiveConcurrencyCache)
+	ctx := context.Background()
+	const id = int64(11)
+	acquire := func(request string, want bool) {
+		t.Helper()
+		got, err := cache.AcquireAccountSlot(ctx, id, 2, request)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	acquire("one", true)
+	acquire("two", true)
+	require.NoError(t, client.Set(ctx, accountWindowKey(id), "1", time.Minute).Err())
+	load, err := cache.GetAccountsLoadBatch(ctx, []service.AccountWithConcurrency{{ID: id, MaxConcurrency: 2}})
+	require.NoError(t, err)
+	require.Equal(t, 2, load[id].CurrentConcurrency)
+	require.Equal(t, 200, load[id].LoadRate)
+	acquire("one", true)
+	acquire("three", false)
+	require.NoError(t, cache.ReleaseAccountSlot(ctx, id, "two"))
+	acquire("three", false)
+	ok, err := live.AcquireLiveLease(ctx, id, 2, 20, 2, 30, "live", false)
+	require.NoError(t, err)
+	require.False(t, ok)
+	server.FastForward(time.Minute)
+	acquire("three", true)
+	require.NoError(t, client.Set(ctx, accountWindowKey(id), "9", time.Minute).Err())
+	acquire("four", false)
+}

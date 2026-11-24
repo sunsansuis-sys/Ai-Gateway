@@ -60,6 +60,23 @@ const (
 	legacyWaitSweepMarkerKey = "concurrency:startup:legacy_wait_sweep:v1"
 )
 
+// Only accounts with a configured positive concurrency limit use runtime windows.
+// A missing or expired window restores the configured limit.
+const accountWindowLua = `
+		local function effectiveLimit(limit, key)
+			if not key or limit <= 0 then return limit end
+			local value = redis.call('GET', key)
+			if value and string.match(value, '^[1-9]%d*$') then
+				return math.min(limit, tonumber(value))
+			end
+			return limit
+		end
+`
+
+func accountWindowKey(id int64) string {
+	return "concurrency:window:account:" + strconv.FormatInt(id, 10)
+}
+
 var (
 	// acquireScript 使用有序集合计数并在未达上限时添加槽位
 	// 使用 Redis TIME 命令获取服务器时间，避免多实例时钟不同步问题
@@ -68,13 +85,13 @@ var (
 	// ARGV[2] = TTL（秒）
 	// ARGV[3] = requestID
 	// 返回 {是否成功, Redis 当前秒}，Go 侧复用同一时间源写活跃索引，省去额外 TIME 往返。
-	acquireScript = redis.NewScript(`
+	acquireScript = redis.NewScript(accountWindowLua + `
 		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
 		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
 		redis.replicate_commands()
 		local key = KEYS[1]
 		local liveKey = KEYS[2]
-		local maxConcurrency = tonumber(ARGV[1])
+		local maxConcurrency = effectiveLimit(tonumber(ARGV[1]), KEYS[3])
 		local ttl = tonumber(ARGV[2])
 		local requestID = ARGV[3]
 
@@ -128,14 +145,14 @@ var (
 		return redis.call('ZCARD', key) + redis.call('ZCARD', liveKey)
 	`)
 
-	acquireLiveLeaseScript = redis.NewScript(`
+	acquireLiveLeaseScript = redis.NewScript(accountWindowLua + `
 		redis.replicate_commands()
 		local accountRegular = KEYS[1]
 		local accountLive = KEYS[2]
 		local userRegular = KEYS[3]
 		local userLive = KEYS[4]
 		local apiLive = KEYS[5]
-		local accountMax = tonumber(ARGV[1])
+		local accountMax = effectiveLimit(tonumber(ARGV[1]), KEYS[6])
 		local userMax = tonumber(ARGV[2])
 		local ttl = tonumber(ARGV[3])
 		local leaseID = ARGV[4]
@@ -631,7 +648,7 @@ func runScriptInt64Pair(ctx context.Context, rdb *redis.Client, script *redis.Sc
 func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
 	key := accountSlotKey(accountID)
 	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取，确保多实例时钟一致
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveAccountSlotKey(accountID)}, maxConcurrency, c.slotTTLSeconds, requestID)
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveAccountSlotKey(accountID), accountWindowKey(accountID)}, maxConcurrency, c.slotTTLSeconds, requestID)
 	if err != nil {
 		return false, err
 	}
@@ -815,6 +832,7 @@ func (c *concurrencyCache) AcquireLiveLease(
 		userSlotKey(userID),
 		liveUserSlotKey(userID),
 		liveAPIKeySlotKey(apiKeyID),
+		accountWindowKey(accountID),
 	}, accountMax, userMax, liveLeaseTTLSeconds, leaseID, replacing).Int()
 	return result == 1, err
 }
@@ -967,6 +985,7 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 		zcardCmd       *redis.IntCmd
 		liveCmd        *redis.IntCmd
 		getCmd         *redis.StringCmd
+		windowCmd      *redis.StringCmd
 	}
 	cmds := make([]accountCmds, 0, len(accounts))
 	for _, acc := range accounts {
@@ -981,6 +1000,7 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 			zcardCmd:       pipe.ZCard(ctx, slotKey),
 			liveCmd:        pipe.ZCard(ctx, liveKey),
 			getCmd:         pipe.Get(ctx, waitKey),
+			windowCmd:      pipe.Get(ctx, accountWindowKey(acc.ID)),
 		}
 		cmds = append(cmds, ac)
 	}
@@ -997,6 +1017,11 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 			waitingCount = v
 		}
 		loadRate := 0
+		if raw := ac.windowCmd.Val(); len(raw) > 0 && raw[0] >= '1' && raw[0] <= '9' {
+			if window, err := strconv.Atoi(raw); err == nil && window > 0 && window < ac.maxConcurrency {
+				ac.maxConcurrency = window
+			}
+		}
 		if ac.maxConcurrency > 0 {
 			loadRate = (currentConcurrency + waitingCount) * 100 / ac.maxConcurrency
 		}
