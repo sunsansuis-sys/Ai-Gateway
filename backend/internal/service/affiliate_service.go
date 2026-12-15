@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"math"
 	"strings"
 	"time"
@@ -18,12 +19,17 @@ var (
 	ErrAffiliateCodeInvalid     = infraerrors.BadRequest("AFFILIATE_CODE_INVALID", "invalid affiliate code")
 	ErrAffiliateCodeTaken       = infraerrors.Conflict("AFFILIATE_CODE_TAKEN", "affiliate code already in use")
 	ErrAffiliateAlreadyBound    = infraerrors.Conflict("AFFILIATE_ALREADY_BOUND", "affiliate inviter already bound")
+	ErrAffiliateCycleDetected   = infraerrors.BadRequest("AFFILIATE_CYCLE_DETECTED", "affiliate inviter chain would form a cycle or is too deep")
 	ErrAffiliateQuotaEmpty      = infraerrors.BadRequest("AFFILIATE_QUOTA_EMPTY", "no affiliate quota available to transfer")
 
+	ErrAffiliateQuotaInconsistent     = infraerrors.Conflict("AFFILIATE_QUOTA_INCONSISTENT", "affiliate profile missing or frozen quota inconsistent; reconciliation required")
 	ErrAffiliateQuotaInsufficient     = infraerrors.BadRequest("AFFILIATE_QUOTA_INSUFFICIENT", "insufficient available affiliate quota")
 	ErrAffiliateWithdrawAmountInvalid = infraerrors.BadRequest("AFFILIATE_WITHDRAW_AMOUNT_INVALID", "invalid offline withdrawal amount")
 )
 
+// AffiliateBindMaxChainDepth is the canonical inviter-chain depth cap shared by the
+// repository bind transaction (authoritative) and the service pre-walk (fast path).
+const AffiliateBindMaxChainDepth = 32
 const (
 	affiliateInviteesLimit = 100
 	// AffiliateCodeMinLength / AffiliateCodeMaxLength bound both system-generated
@@ -103,8 +109,10 @@ type AffiliateRepository interface {
 	EnsureUserAffiliate(ctx context.Context, userID int64) (*AffiliateSummary, error)
 	GetAffiliateByCode(ctx context.Context, code string) (*AffiliateSummary, error)
 	BindInviter(ctx context.Context, userID, inviterID int64) (bool, error)
-	AccrueQuota(ctx context.Context, inviterID, inviteeUserID int64, amount float64, freezeHours int, sourceOrderID *int64) (bool, error)
+	AccrueQuota(ctx context.Context, inviterID, inviteeUserID int64, amount float64, freezeHours int, sourceOrderID *int64, perInviteeCap float64) (float64, error)
 	GetAccruedRebateFromInvitee(ctx context.Context, inviterID, inviteeUserID int64) (float64, error)
+	ClawbackRebateForRefund(ctx context.Context, orderID int64, refundAmount, orderAmount float64) (float64, []int64, error)
+	GetInviterID(ctx context.Context, userID int64) (*int64, error)
 	ThawFrozenQuota(ctx context.Context, userID int64) (float64, error)
 	TransferQuotaToBalance(ctx context.Context, userID int64) (float64, float64, error)
 	WithdrawQuota(ctx context.Context, userID int64, amount float64, operationID string) (*AffiliateWithdrawResult, error)
@@ -166,6 +174,9 @@ type AffiliateInviteRecord struct {
 // 的流水没有订单信息，OrderID/OrderAmount/PayAmount 为 nil；被邀请人账号被删除时
 // InviteeID 为 nil。
 type AffiliateRebateRecord struct {
+	SourceType      string    `json:"source_type"`
+	SourceID        *int64    `json:"source_id"`
+	SourceEventID   *string   `json:"source_event_id"`
 	OrderID         *int64    `json:"order_id"`
 	OutTradeNo      string    `json:"out_trade_no"`
 	InviterID       int64     `json:"inviter_id"`
@@ -265,8 +276,11 @@ func (s *AffiliateService) EnsureUserAffiliate(ctx context.Context, userID int64
 func (s *AffiliateService) GetAffiliateDetail(ctx context.Context, userID int64) (*AffiliateDetail, error) {
 	// Lazy thaw: move any matured frozen quota to available before reading.
 	if s != nil && s.repo != nil {
-		// best-effort: thaw failure is non-fatal
-		_, _ = s.repo.ThawFrozenQuota(ctx, userID)
+		// Keep best-effort reads for transient failures, but never show
+		// a quota we know to be inconsistent with the ledger.
+		if _, err := s.repo.ThawFrozenQuota(ctx, userID); errors.Is(err, ErrAffiliateQuotaInconsistent) {
+			return nil, ErrAffiliateQuotaInconsistent
+		}
 	}
 
 	summary, err := s.EnsureUserAffiliate(ctx, userID)
@@ -324,9 +338,35 @@ func (s *AffiliateService) BindInviterByCode(ctx context.Context, userID int64, 
 	if inviterSummary == nil || inviterSummary.UserID <= 0 || inviterSummary.UserID == userID {
 		return ErrAffiliateCodeInvalid
 	}
+	// 快速路径环/深度预检（权威复检在 BindInviter 事务内，含用户对 advisory lock）：
+	// 成环或链路过深一律拒绝，不静默放行；对外统一映射为无效码，不泄露邀请链结构。
+	if cur := inviterSummary.UserID; cur > 0 {
+		seen := map[int64]bool{userID: true}
+		depth := 0
+		for ; cur > 0 && depth < AffiliateBindMaxChainDepth; depth++ {
+			if cur == userID || seen[cur] {
+				return ErrAffiliateCodeInvalid
+			}
+			seen[cur] = true
+			next, err := s.repo.GetInviterID(ctx, cur)
+			if err != nil {
+				return err
+			}
+			if next == nil {
+				break
+			}
+			cur = *next
+		}
+		if depth >= AffiliateBindMaxChainDepth {
+			return ErrAffiliateCodeInvalid
+		}
+	}
 
 	bound, err := s.repo.BindInviter(ctx, userID, inviterSummary.UserID)
 	if err != nil {
+		if errors.Is(err, ErrAffiliateCycleDetected) {
+			return ErrAffiliateCodeInvalid
+		}
 		return err
 	}
 	if !bound {
@@ -379,19 +419,21 @@ func (s *AffiliateService) AccrueInviteRebateForOrder(ctx context.Context, invit
 		return 0, nil
 	}
 
-	// 单人上限检查：精确截断到剩余额度
+	// 单人上限检查：精确截断到剩余额度（快路径；权威截断在 AccrueQuota 事务内复检）
+	perInviteeCap := 0.0
 	if s.settingService != nil {
-		if perInviteeCap := s.settingService.GetAffiliateRebatePerInviteeCap(ctx); perInviteeCap > 0 {
-			existing, err := s.repo.GetAccruedRebateFromInvitee(ctx, *inviteeSummary.InviterID, inviteeUserID)
-			if err != nil {
-				return 0, err
-			}
-			if existing >= perInviteeCap {
-				return 0, nil
-			}
-			if remaining := perInviteeCap - existing; rebate > remaining {
-				rebate = roundTo(remaining, 8)
-			}
+		perInviteeCap = s.settingService.GetAffiliateRebatePerInviteeCap(ctx)
+	}
+	if perInviteeCap > 0 {
+		existing, err := s.repo.GetAccruedRebateFromInvitee(ctx, *inviteeSummary.InviterID, inviteeUserID)
+		if err != nil {
+			return 0, err
+		}
+		if existing >= perInviteeCap {
+			return 0, nil
+		}
+		if remaining := perInviteeCap - existing; rebate > remaining {
+			rebate = roundTo(remaining, 8)
 		}
 	}
 
@@ -400,14 +442,9 @@ func (s *AffiliateService) AccrueInviteRebateForOrder(ctx context.Context, invit
 		freezeHours = s.settingService.GetAffiliateRebateFreezeHours(ctx)
 	}
 
-	applied, err := s.repo.AccrueQuota(ctx, *inviteeSummary.InviterID, inviteeUserID, rebate, freezeHours, sourceOrderID)
-	if err != nil {
-		return 0, err
-	}
-	if !applied {
-		return 0, nil
-	}
-	return rebate, nil
+	// The locked cap check can reduce the credit after this pre-check.
+	// Payment audit must record the amount committed to the ledger.
+	return s.repo.AccrueQuota(ctx, *inviteeSummary.InviterID, inviteeUserID, rebate, freezeHours, sourceOrderID, perInviteeCap)
 }
 
 // resolveRebateRatePercent returns the inviter's exclusive rate when set,
@@ -430,6 +467,26 @@ func (s *AffiliateService) globalRebateRatePercent(ctx context.Context) float64 
 		return AffiliateRebateRateDefault
 	}
 	return s.settingService.GetAffiliateRebateRatePercent(ctx)
+}
+
+// ClawbackRebateForRefund reclaims affiliate rebates tied to a refunded payment order.
+// Called from the refund success transaction; failures must roll the refund finalization.
+// Runs even when the affiliate switch is currently off: historical rebates remain reclaimable.
+func (s *AffiliateService) ClawbackRebateForRefund(ctx context.Context, orderID int64, refundAmount, orderAmount float64) (float64, error) {
+	if s == nil || s.repo == nil {
+		return 0, nil
+	}
+	total, inviters, err := s.repo.ClawbackRebateForRefund(ctx, orderID, refundAmount, orderAmount)
+	if err != nil {
+		return 0, err
+	}
+	for _, inviterID := range inviters {
+		s.invalidateAffiliateCaches(ctx, inviterID)
+	}
+	if total > 0 {
+		slog.Info("affiliate rebate clawback applied", "order_id", orderID, "clawback", total, "inviters", len(inviters))
+	}
+	return total, nil
 }
 
 func (s *AffiliateService) TransferAffiliateQuota(ctx context.Context, userID int64) (float64, float64, error) {

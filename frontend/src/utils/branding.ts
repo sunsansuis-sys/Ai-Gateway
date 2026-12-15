@@ -1,5 +1,10 @@
 import { sanitizeUrl } from '@/utils/url'
 
+export function displaySiteName(value?: string): string {
+  const name = value?.trim()
+  return name && name !== 'Sub2API' ? name : 'AI Gateway'
+}
+
 export function updateFavicon(logoUrl: string): void {
   const sanitizedLogoUrl = sanitizeUrl(logoUrl, {
     allowRelative: true,

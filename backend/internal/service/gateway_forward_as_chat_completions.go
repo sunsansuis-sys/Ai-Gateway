@@ -33,6 +33,19 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
+	ctx = s.withConcurrencyCooldownPolicy(ctx, c)
+	result, err := s.forwardAsChatCompletionsAnthropic(ctx, c, account, body, parsed)
+	s.observeAccountWindow(ctx, account, result, err)
+	return result, err
+}
+
+func (s *GatewayService) forwardAsChatCompletionsAnthropic(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	parsed *ParsedRequest,
+) (*ForwardResult, error) {
 	startTime := time.Now()
 
 	// 1. Parse Chat Completions request

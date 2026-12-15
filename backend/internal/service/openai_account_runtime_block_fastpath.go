@@ -243,6 +243,9 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 	}
 
 	now := time.Now()
+	if explicitReset, _, ok := parseExplicit429ResetTime(headers, now); ok && (resetAt == nil || explicitReset.After(*resetAt)) {
+		resetAt = &explicitReset
+	}
 	cooldownUntil := now.Add(openAIOAuth429FallbackCooldown)
 	if resetAt != nil && resetAt.After(now) {
 		cooldownUntil = *resetAt
@@ -480,6 +483,10 @@ func (s *OpenAIGatewayService) clearOpenAIAccountModelTransientState(accountID i
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountModelRuntimeBlocked(account *Account, requestedModel string) bool {
+	return s.modelBlockedForSelection(context.Background(), account, requestedModel)
+}
+
+func (s *OpenAIGatewayService) modelBlockedForSelection(ctx context.Context, account *Account, requestedModel string) bool {
 	if s == nil || account == nil {
 		return false
 	}
@@ -488,7 +495,7 @@ func (s *OpenAIGatewayService) isOpenAIAccountModelRuntimeBlocked(account *Accou
 		return false
 	}
 	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, requestedModel)
-	return state.isBlocked(account.ID, openAIAccountModelTransientModel(canonicalModel), time.Now())
+	return state.blockedForSelection(ctx, account.ID, openAIAccountModelTransientModel(canonicalModel), time.Now())
 }
 
 func accountPersistedSchedulingCooldownActive(account *Account) bool {
@@ -568,6 +575,10 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 // are left alone. This is fail-open if a DB write failed or the snapshot has
 // not caught up yet: empty cooldown fields drop the local account-level block.
 func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Account, requestedModel string) bool {
+	return s.blockedForSelection(context.Background(), account, requestedModel)
+}
+
+func (s *OpenAIGatewayService) blockedForSelection(ctx context.Context, account *Account, requestedModel string) bool {
 	if s == nil {
 		return false
 	}
@@ -578,7 +589,7 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Acc
 		}
 		s.clearOpenAIAccountRuntimeBlockIfUnchanged(account.ID, snapshot)
 	}
-	return s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel)
+	return s.modelBlockedForSelection(ctx, account, requestedModel)
 }
 
 func (s *OpenAIGatewayService) recordOpenAIOAuth429() {

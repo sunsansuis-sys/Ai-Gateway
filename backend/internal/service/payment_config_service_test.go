@@ -406,8 +406,9 @@ func newPaymentConfigServiceTestClient(t *testing.T) *dbent.Client {
 }
 
 type paymentConfigSettingRepoStub struct {
-	values  map[string]string
-	updates map[string]string
+	values   map[string]string
+	updates  map[string]string
+	writeErr error
 }
 
 func (s *paymentConfigSettingRepoStub) Get(context.Context, string) (*Setting, error) {
@@ -425,6 +426,9 @@ func (s *paymentConfigSettingRepoStub) GetMultiple(_ context.Context, keys []str
 	return out, nil
 }
 func (s *paymentConfigSettingRepoStub) SetMultiple(_ context.Context, values map[string]string) error {
+	if s.writeErr != nil {
+		return s.writeErr
+	}
 	s.updates = make(map[string]string, len(values))
 	for key, value := range values {
 		s.updates[key] = value
@@ -439,6 +443,36 @@ func (s *paymentConfigSettingRepoStub) GetAll(context.Context) (map[string]strin
 	return s.values, nil
 }
 func (s *paymentConfigSettingRepoStub) Delete(context.Context, string) error { return nil }
+
+func TestUpdatePaymentConfig_InvalidatesFrontendConfigAfterCommit(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("writeFailure=%t", fail), func(t *testing.T) {
+			repo := &paymentConfigSettingRepoStub{}
+			if fail {
+				repo.writeErr = fmt.Errorf("write failed")
+			}
+			settings := &SettingService{}
+			svc := ProvidePaymentConfigService(nil, repo, nil, settings)
+			calls := 0
+			// Router registration happens after service construction.
+			settings.SetOnUpdateCallback(func() {
+				calls++
+				if repo.values[SettingPaymentEnabled] != "true" {
+					t.Fatal("cache invalidated before setting was persisted")
+				}
+			})
+			enabled := true
+			err := svc.UpdatePaymentConfig(context.Background(), UpdatePaymentConfigRequest{Enabled: &enabled})
+			if fail {
+				if err == nil || calls != 0 {
+					t.Fatalf("failed write: err=%v, callback calls=%d", err, calls)
+				}
+			} else if err != nil || calls != 1 {
+				t.Fatalf("successful write: err=%v, callback calls=%d", err, calls)
+			}
+		})
+	}
+}
 
 func TestUpdatePaymentConfig_PersistsVisibleMethodRouting(t *testing.T) {
 	repo := &paymentConfigSettingRepoStub{values: map[string]string{

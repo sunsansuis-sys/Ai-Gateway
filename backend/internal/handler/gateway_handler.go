@@ -662,11 +662,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		}
 	}()
 
+	attemptNumber := 0
 	for {
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
 		retryWithFallback := false
 
 		for {
+			attemptNumber++
+			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.GatewayAttempt, attemptNumber))
 			attemptParsedReq, err := parsedReq.CloneForBody(body)
 			if err != nil {
 				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")

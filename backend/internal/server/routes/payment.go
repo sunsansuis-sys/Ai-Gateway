@@ -103,6 +103,9 @@ func RegisterPaymentRoutes(
 		adminGroup.PUT("/config", adminPaymentHandler.UpdateConfig)
 
 		// Orders
+		adminGroup.GET("/external-refunds", adminPaymentHandler.ListExternalRefunds)
+		adminGroup.GET("/external-refunds/:id", adminPaymentHandler.GetExternalRefund)
+		adminGroup.POST("/external-refunds/:id/review", adminPaymentHandler.ReviewExternalRefund)
 		adminOrders := adminGroup.Group("/orders")
 		{
 			adminOrders.GET("", adminPaymentHandler.ListOrders)

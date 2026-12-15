@@ -134,12 +134,15 @@ type RefundPlan struct {
 	BalanceToDeduct float64
 	SubDaysToDeduct int
 	SubscriptionID  int64
+	// Attempt is the persisted refund attempt (attempt-based flow only).
+	Attempt *RefundAttempt
 	// deductionHeld 表示扣减已在进入 REFUND_PENDING 前执行并保留，终态收敛时不再重复扣减。
 	deductionHeld bool
 }
 
 type RefundResult struct {
 	Success         bool    `json:"success"`
+	Pending         bool    `json:"pending,omitempty"`
 	Warning         string  `json:"warning,omitempty"`
 	RequireForce    bool    `json:"require_force,omitempty"`
 	BalanceDeducted float64 `json:"balance_deducted,omitempty"`
@@ -201,6 +204,9 @@ type PaymentService struct {
 	resumeService            *PaymentResumeService
 	affiliateService         *AffiliateService
 	notificationEmailService *NotificationEmailService
+	// refundAttempts enables the crash-recoverable attempt-based refund flow.
+	// nil keeps the legacy refund behavior (unit tests / unwired deployments).
+	refundAttempts PaymentRefundAttemptRepository
 }
 
 func NewPaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService) *PaymentService {

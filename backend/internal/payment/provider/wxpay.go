@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -433,10 +434,37 @@ func (w *Wxpay) VerifyNotification(ctx context.Context, rawBody string, headers 
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}
-	var tx payments.Transaction
-	nr, err := w.notifyHandler.ParseNotifyRequest(ctx, r, &tx)
+	var payload json.RawMessage
+	nr, err := w.notifyHandler.ParseNotifyRequest(ctx, r, &payload)
 	if err != nil {
 		return nil, fmt.Errorf("wxpay verify notification: %w", err)
+	}
+	if strings.HasPrefix(nr.EventType, "REFUND.") {
+		var refund struct {
+			Mchid         string `json:"mchid"`
+			TransactionID string `json:"transaction_id"`
+			OrderID       string `json:"out_trade_no"`
+			RefundNo      string `json:"out_refund_no"`
+			Status        string `json:"refund_status"`
+			Amount        struct {
+				Refund   int64  `json:"refund"`
+				Currency string `json:"currency"`
+			} `json:"amount"`
+		}
+		if err := json.Unmarshal(payload, &refund); err != nil {
+			return nil, err
+		}
+		if refund.Amount.Currency == "" {
+			refund.Amount.Currency = "CNY"
+		}
+		if refund.Mchid != w.config["mchId"] || refund.RefundNo == "" {
+			return nil, fmt.Errorf("wxpay refund merchant or identity mismatch")
+		}
+		return &payment.PaymentNotification{TradeNo: refund.TransactionID, OrderID: refund.OrderID, Amount: payment.FenToYuan(refund.Amount.Refund), Status: "external_refund", ExternalRefund: &payment.ExternalRefundNotification{InstanceID: w.instanceID, RefundNo: refund.RefundNo, Currency: refund.Amount.Currency, Status: refund.Status}}, nil
+	}
+	var tx payments.Transaction
+	if err := json.Unmarshal(payload, &tx); err != nil {
+		return nil, err
 	}
 	if nr.EventType != wxpayEventTransactionSuccess {
 		return nil, nil
@@ -471,6 +499,9 @@ func (w *Wxpay) Refund(ctx context.Context, req payment.RefundRequest) (*payment
 	rs := refunddomestic.RefundsApiService{Client: c}
 	cur := wxpayCurrency
 	outRefundNo := wxpayRefundID(req.OrderID, req.Amount)
+	if refundNo := strings.TrimSpace(req.RefundNo); refundNo != "" {
+		outRefundNo = refundNo // stable per-attempt key: retry/recover dedupes at WeChat
+	}
 	res, _, err := rs.Create(ctx, refunddomestic.CreateRequest{
 		OutTradeNo:  core.String(req.OrderID),
 		OutRefundNo: core.String(outRefundNo),
@@ -493,6 +524,12 @@ func (w *Wxpay) QueryRefund(ctx context.Context, req payment.RefundQueryRequest)
 		return nil, err
 	}
 	outRefundNo := strings.TrimSpace(req.RefundID)
+	if req.RefundNo != "" && outRefundNo != "" && outRefundNo != req.RefundNo {
+		return nil, payment.ErrRefundIdentityMismatch
+	}
+	if outRefundNo == "" {
+		outRefundNo = strings.TrimSpace(req.RefundNo) // platform per-attempt refund number
+	}
 	if outRefundNo == "" {
 		outRefundNo = wxpayRefundID(req.OrderID, req.Amount)
 	}
@@ -506,18 +543,30 @@ func (w *Wxpay) QueryRefund(ctx context.Context, req payment.RefundQueryRequest)
 	if err != nil {
 		return nil, fmt.Errorf("wxpay query refund: %w", err)
 	}
+	if res == nil || res.OutRefundNo == nil || *res.OutRefundNo != outRefundNo {
+		return nil, payment.ErrRefundIdentityMismatch
+	}
+	if req.TradeNo != "" && (res.TransactionId == nil || *res.TransactionId != req.TradeNo) {
+		return nil, payment.ErrRefundIdentityMismatch
+	}
+	if req.Amount != "" {
+		want, e := payment.AmountToMinorUnit(req.Amount, "CNY")
+		if e != nil || res.Amount == nil || res.Amount.Refund == nil || *res.Amount.Refund != want {
+			return nil, payment.ErrRefundIdentityMismatch
+		}
+	}
 	status := payment.ProviderStatusPending
 	if res != nil && res.Status != nil {
 		switch *res.Status {
 		case refunddomestic.STATUS_SUCCESS:
 			status = payment.ProviderStatusSuccess
-		case refunddomestic.STATUS_CLOSED, refunddomestic.STATUS_ABNORMAL:
+		case refunddomestic.STATUS_CLOSED:
 			status = payment.ProviderStatusFailed
 		default:
 			status = payment.ProviderStatusPending
 		}
 	}
-	return &payment.RefundResponse{RefundID: outRefundNo, Status: status}, nil
+	return &payment.RefundResponse{RefundID: outRefundNo, RefundNo: req.RefundNo, Status: status}, nil
 }
 
 func wxpayRefundID(orderID, amount string) string {

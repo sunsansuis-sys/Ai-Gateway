@@ -75,7 +75,7 @@ func (s *RateLimitService) handleCNProviderQuotaExhausted403(
 	account *Account,
 	upstreamMsg string,
 ) {
-	if s.cooldownCNProviderToQuotaSnapshotReset(ctx, account, cnQuotaExhaustedReasonPrefix, "cn_quota_exhausted_rate_limited") != nil {
+	if s.cooldownCNProviderToQuotaSnapshotReset(ctx, account, nil, cnQuotaExhaustedReasonPrefix, "cn_quota_exhausted_rate_limited") != nil {
 		return
 	}
 
@@ -299,22 +299,26 @@ func cnProviderQuotaSnapshotReset(account *Account, now time.Time) *time.Time {
 // Coding Plan）与配额耗尽 403 共用。仅在冷却成功持久化后返回非 nil；
 // 无快照或写库失败时返回 nil，由调用方落入各自的兜底逻辑（避免写库失败
 // 时账号完全失去持久冷却）。
-func (s *RateLimitService) cooldownCNProviderToQuotaSnapshotReset(ctx context.Context, account *Account, reason, logEvent string) *time.Time {
-	until := cnProviderQuotaSnapshotReset(account, time.Now())
+func (s *RateLimitService) cooldownCNProviderToQuotaSnapshotReset(ctx context.Context, account *Account, headers http.Header, reason, logEvent string) *time.Time {
+	now := time.Now()
+	until := cnProviderQuotaSnapshotReset(account, now)
 	if until == nil {
 		return nil
 	}
-	s.notifyAccountSchedulingBlocked(account, *until, reason)
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, *until); err != nil {
-		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
+	target := *until
+	if explicitReset, _, ok := parseExplicit429ResetTime(headers, now); ok && explicitReset.After(target) {
+		target = explicitReset
+	}
+	effectiveReset, saved := s.setAccountRateLimitedNeverShrink(ctx, account, target, reason)
+	if !saved {
 		return nil
 	}
-	slog.Info(logEvent,
+	cooldownLogger(ctx).Info(logEvent,
 		"account_id", account.ID,
 		"platform", account.Platform,
-		"reset_at", until.UTC(),
+		"reset_at", effectiveReset.UTC(),
 	)
-	return until
+	return &effectiveReset
 }
 
 // setCNProviderTempUnschedulable 写临时停调（含调度层通知与日志），供 CN 403
@@ -342,20 +346,22 @@ func (s *RateLimitService) applyCNProviderReactive429(
 	responseBody []byte,
 ) bool {
 	if account.IsOpenCodeGo() {
-		if s.cooldownCNProviderToQuotaSnapshotReset(ctx, account, "429", "opencode_go_rate_limited") != nil {
+		if s.cooldownCNProviderToQuotaSnapshotReset(ctx, account, headers, "429", "opencode_go_rate_limited") != nil {
 			return true
 		}
 		if resetAt := parseOpenAIRateLimitResetTime(responseBody); resetAt != nil {
 			resetTime := time.Unix(*resetAt, 0)
-			s.notifyAccountSchedulingBlocked(account, resetTime, "429")
-			if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetTime); err != nil {
-				slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
+			if explicitReset, _, ok := parseExplicit429ResetTime(headers, time.Now()); ok && explicitReset.After(resetTime) {
+				resetTime = explicitReset
+			}
+			effectiveReset, saved := s.setAccountRateLimitedNeverShrink(ctx, account, resetTime, "429")
+			if !saved {
 				return true
 			}
-			slog.Info("opencode_go_rate_limited",
+			cooldownLogger(ctx).Info("opencode_go_rate_limited",
 				"account_id", account.ID,
 				"platform", account.Platform,
-				"reset_at", resetTime,
+				"reset_at", effectiveReset,
 			)
 			return true
 		}
@@ -387,7 +393,7 @@ func (s *RateLimitService) applyCNProviderReactive429(
 	// 3) Coding Plan 窗口耗尽：冷却到快照中最早的窗口重置点（见
 	// cnProviderQuotaSnapshotReset：429 多由 5h 窗口触发，取较早点避免过度停调）。
 	if account.IsCodingPlan() &&
-		s.cooldownCNProviderToQuotaSnapshotReset(ctx, account, "429", "cn_coding_plan_rate_limited") != nil {
+		s.cooldownCNProviderToQuotaSnapshotReset(ctx, account, headers, "429", "cn_coding_plan_rate_limited") != nil {
 		return true
 	}
 	return false

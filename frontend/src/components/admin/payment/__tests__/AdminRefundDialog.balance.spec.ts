@@ -45,6 +45,11 @@ describe('refund balance warning', () => {
     expect(wrapper.text()).not.toContain(warning)
   })
 
+  it('preserves previously refunded amount after a continuation fails', async () => {
+    const wrapper = await openRefund({ status: 'REFUND_FAILED', refund_amount: 80, refund_at: '2026-12-11T00:00:00Z' })
+    expect((wrapper.get('input[type="number"]').element as HTMLInputElement).value).toBe('20')
+  })
+
   it('keeps the warning hidden when balance deduction is disabled', async () => {
     const wrapper = await openRefund()
     await wrapper.get('#deduct-balance').setValue(false)

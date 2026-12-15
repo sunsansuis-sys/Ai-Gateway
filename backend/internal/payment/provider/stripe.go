@@ -230,7 +230,12 @@ func (s *Stripe) Refund(ctx context.Context, req payment.RefundRequest) (*paymen
 		Amount:        stripe.Int64(amountInMinorUnit),
 		Reason:        stripe.String(string(stripe.RefundReasonRequestedByCustomer)),
 	}
-	params.SetIdempotencyKey(fmt.Sprintf("re-%s-%d", req.OrderID, amountInMinorUnit))
+	idempotencyKey := fmt.Sprintf("re-%s-%d", req.OrderID, amountInMinorUnit)
+	if refundNo := strings.TrimSpace(req.RefundNo); refundNo != "" {
+		idempotencyKey = refundNo // stable retry key; metadata survives key retention expiry
+		params.Metadata = map[string]string{"sub2_refund_no": refundNo}
+	}
+	params.SetIdempotencyKey(idempotencyKey)
 	params.Context = ctx
 
 	r, err := s.sc.V1Refunds.Create(ctx, params)
@@ -249,37 +254,74 @@ func (s *Stripe) Refund(ctx context.Context, req payment.RefundRequest) (*paymen
 	}, nil
 }
 
-// QueryRefund retrieves a Stripe refund by refund ID when available, otherwise
-// falls back to the latest refund for the PaymentIntent.
+// QueryRefund never selects the newest refund as a substitute for identity.
 func (s *Stripe) QueryRefund(ctx context.Context, req payment.RefundQueryRequest) (*payment.RefundResponse, error) {
 	s.ensureInit()
-
-	var r *stripe.Refund
-	var err error
-	if refundID := strings.TrimSpace(req.RefundID); refundID != "" {
-		r, err = s.sc.V1Refunds.Retrieve(ctx, refundID, nil)
+	var refund *stripe.Refund
+	if req.RefundID != "" {
+		var err error
+		refund, err = s.sc.V1Refunds.Retrieve(ctx, req.RefundID, nil)
 		if err != nil {
 			return nil, fmt.Errorf("stripe query refund: %w", err)
 		}
 	} else {
-		tradeNo := strings.TrimSpace(req.TradeNo)
-		if tradeNo == "" {
-			return nil, fmt.Errorf("stripe query refund: missing payment intent id")
+		if req.RefundNo == "" || req.TradeNo == "" {
+			return nil, payment.ErrRefundQueryInconclusive
 		}
-		params := &stripe.RefundListParams{PaymentIntent: stripe.String(tradeNo)}
-		params.Limit = stripe.Int64(1)
-		list := s.sc.V1Refunds.List(ctx, params)
-		if list.Err() != nil {
-			return nil, fmt.Errorf("stripe query refund: %w", list.Err())
+		params := &stripe.RefundListParams{PaymentIntent: stripe.String(req.TradeNo)}
+		params.Limit = stripe.Int64(100)
+		count, ambiguous := 0, false
+		for item, err := range s.sc.V1Refunds.List(ctx, params).All(ctx) {
+			if err != nil {
+				return nil, fmt.Errorf("stripe list refunds: %w", err)
+			}
+			count++
+			if count > 1000 {
+				return nil, payment.ErrRefundQueryInconclusive
+			}
+			if item == nil || item.Metadata["sub2_refund_no"] == "" {
+				ambiguous = true
+				continue
+			}
+			if item.Metadata["sub2_refund_no"] == req.RefundNo {
+				if refund != nil {
+					return nil, payment.ErrRefundIdentityMismatch
+				}
+				refund = item
+			}
 		}
-		refunds := list.Data()
-		if len(refunds) == 0 {
-			return nil, fmt.Errorf("stripe query refund: no refund found")
+		if refund == nil {
+			if ambiguous {
+				return nil, payment.ErrRefundQueryInconclusive
+			}
+			return nil, payment.ErrRefundNotFound
 		}
-		r = refunds[0]
 	}
+	if err := s.checkRefundIdentity(refund, req); err != nil {
+		return nil, err
+	}
+	return &payment.RefundResponse{RefundID: refund.ID, RefundNo: req.RefundNo, Status: stripeRefundProviderStatus(refund.Status)}, nil
+}
 
-	return &payment.RefundResponse{RefundID: r.ID, Status: stripeRefundProviderStatus(r.Status)}, nil
+func (s *Stripe) checkRefundIdentity(r *stripe.Refund, req payment.RefundQueryRequest) error {
+	if r == nil || r.ID == "" || (req.RefundID != "" && r.ID != req.RefundID) {
+		return payment.ErrRefundIdentityMismatch
+	}
+	if req.TradeNo != "" && (r.PaymentIntent == nil || r.PaymentIntent.ID != req.TradeNo) {
+		return payment.ErrRefundIdentityMismatch
+	}
+	// Legacy refunds with a persisted channel ID may lack metadata. A metadata
+	// conflict is never ignored, and ID-less lookup always requires metadata.
+	if req.RefundNo != "" && ((r.Metadata["sub2_refund_no"] != "" && r.Metadata["sub2_refund_no"] != req.RefundNo) || (req.RefundID == "" && r.Metadata["sub2_refund_no"] != req.RefundNo)) {
+		return payment.ErrRefundIdentityMismatch
+	}
+	if req.Amount != "" {
+		amount, err := payment.AmountToMinorUnit(req.Amount, s.currency())
+		if err != nil || r.Amount != amount || !strings.EqualFold(string(r.Currency), s.currency()) {
+			return payment.ErrRefundIdentityMismatch
+		}
+	}
+	return nil
 }
 
 func stripeRefundProviderStatus(status stripe.RefundStatus) string {

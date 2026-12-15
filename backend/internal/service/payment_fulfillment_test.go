@@ -122,7 +122,7 @@ func (r *paymentFulfillmentAffiliateRepoStub) BindInviter(context.Context, int64
 	panic("unexpected BindInviter call")
 }
 
-func (r *paymentFulfillmentAffiliateRepoStub) AccrueQuota(_ context.Context, inviterID, inviteeUserID int64, amount float64, freezeHours int, sourceOrderID *int64) (bool, error) {
+func (r *paymentFulfillmentAffiliateRepoStub) AccrueQuota(_ context.Context, inviterID, inviteeUserID int64, amount float64, freezeHours int, sourceOrderID *int64, _ float64) (float64, error) {
 	var sourceCopy *int64
 	if sourceOrderID != nil {
 		v := *sourceOrderID
@@ -135,11 +135,19 @@ func (r *paymentFulfillmentAffiliateRepoStub) AccrueQuota(_ context.Context, inv
 		freezeHours:   freezeHours,
 		sourceOrderID: sourceCopy,
 	})
-	return true, nil
+	return amount, nil
 }
 
 func (r *paymentFulfillmentAffiliateRepoStub) GetAccruedRebateFromInvitee(context.Context, int64, int64) (float64, error) {
 	return 0, nil
+}
+
+func (r *paymentFulfillmentAffiliateRepoStub) ClawbackRebateForRefund(context.Context, int64, float64, float64) (float64, []int64, error) {
+	panic("unexpected ClawbackRebateForRefund call")
+}
+
+func (r *paymentFulfillmentAffiliateRepoStub) GetInviterID(context.Context, int64) (*int64, error) {
+	return nil, nil
 }
 
 func (r *paymentFulfillmentAffiliateRepoStub) ThawFrozenQuota(context.Context, int64) (float64, error) {
@@ -1293,3 +1301,23 @@ func TestExecuteSubscriptionFulfillmentDoesNotDuplicateWorkAfterLegacySuccessAud
 
 var _ AffiliateRepository = (*paymentFulfillmentAffiliateRepoStub)(nil)
 var _ SettingRepository = (*paymentFulfillmentSettingRepoStub)(nil)
+
+func TestPaymentCompletionStatisticsExcludesBonusAndReplays(t *testing.T) {
+	ctx := context.Background()
+	c := newPaymentConfigServiceTestClient(t)
+	o := createPaymentFulfillmentSubscriptionOrder(t, ctx, c, OrderStatusPaid, time.Now())
+	var err error
+	o, err = c.PaymentOrder.UpdateOneID(o.ID).SetOrderType(payment.OrderTypeBalance).SetAmount(100).SetBonusAmount(20).Save(ctx)
+	require.NoError(t, err)
+	o, err = c.PaymentOrder.Get(ctx, o.ID)
+	require.NoError(t, err)
+	svc := &PaymentService{entClient: c}
+	lease, err := svc.acquirePaymentFulfillmentLease(ctx, o)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	require.NoError(t, svc.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS"))
+	require.NoError(t, svc.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS"))
+	u, err := c.User.Get(ctx, o.UserID)
+	require.NoError(t, err)
+	require.Equal(t, 80.0, u.TotalRecharged)
+}

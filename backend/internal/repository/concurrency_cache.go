@@ -372,15 +372,23 @@ var (
 )
 
 type concurrencyCache struct {
-	rdb                 *redis.Client
-	slotTTLSeconds      int // 槽位过期时间（秒）
-	waitQueueTTLSeconds int // 等待队列过期时间（秒）
+	rdb                    *redis.Client
+	slotTTLSeconds         int // 槽位过期时间（秒）
+	waitQueueTTLSeconds    int // 等待队列过期时间（秒）
+	aimdDecreaseCooldownMs int // AIMD 缩窗去重冷却（毫秒）
+	aimdIncreaseIntervalMs int // AIMD 扩窗观察与步进周期（毫秒）
 }
 
 // NewConcurrencyCache 创建并发控制缓存
 // slotTTLMinutes: 槽位过期时间（分钟），0 或负数使用默认值 15 分钟
 // waitQueueTTLSeconds: 等待队列过期时间（秒），0 或负数使用 slot TTL
 func NewConcurrencyCache(rdb *redis.Client, slotTTLMinutes int, waitQueueTTLSeconds int) service.ConcurrencyCache {
+	return NewConcurrencyCacheWithAIMD(rdb, slotTTLMinutes, waitQueueTTLSeconds, defaultAIMDCooldownMs, defaultAIMDCooldownMs)
+}
+
+// NewConcurrencyCacheWithAIMD 创建带自定义 AIMD 缩窗去重与扩窗观察周期的并发控制缓存。
+// 0 或负数回退默认 10000 ms；显式正数按 [minAIMDCooldownMs, maxAIMDCooldownMs] 做安全边界钳制。
+func NewConcurrencyCacheWithAIMD(rdb *redis.Client, slotTTLMinutes int, waitQueueTTLSeconds int, decreaseCooldownMs int, increaseIntervalMs int) service.ConcurrencyCache {
 	if slotTTLMinutes <= 0 {
 		slotTTLMinutes = defaultSlotTTLMinutes
 	}
@@ -388,9 +396,11 @@ func NewConcurrencyCache(rdb *redis.Client, slotTTLMinutes int, waitQueueTTLSeco
 		waitQueueTTLSeconds = slotTTLMinutes * 60
 	}
 	return &concurrencyCache{
-		rdb:                 rdb,
-		slotTTLSeconds:      slotTTLMinutes * 60,
-		waitQueueTTLSeconds: waitQueueTTLSeconds,
+		rdb:                    rdb,
+		slotTTLSeconds:         slotTTLMinutes * 60,
+		waitQueueTTLSeconds:    waitQueueTTLSeconds,
+		aimdDecreaseCooldownMs: normalizeAIMDIntervalMs(decreaseCooldownMs),
+		aimdIncreaseIntervalMs: normalizeAIMDIntervalMs(increaseIntervalMs),
 	}
 }
 

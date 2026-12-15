@@ -474,7 +474,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
-	return resultWithUsage(), nil
+	result := resultWithUsage()
+	// A billing result can survive a disconnect without a successful stream.
+	// Cancellation after a terminal event alone is normal for SSE clients.
+	result.ClientDisconnect = clientDisconnected || (clientAborted && !terminal.Terminated())
+	return result, nil
 }
 
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。

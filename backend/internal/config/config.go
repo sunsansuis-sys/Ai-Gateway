@@ -1049,7 +1049,11 @@ const (
 
 // GatewayConfig API网关相关配置
 type GatewayConfig struct {
-	AccountAIMDEnabled bool `mapstructure:"account_aimd_enabled"`
+	PrefixAffinityEnabled          bool `mapstructure:"prefix_affinity_enabled"`
+	AccountAIMDEnabled             bool `mapstructure:"account_aimd_enabled"`
+	AccountAIMDConcurrencyCooldown bool `mapstructure:"account_aimd_concurrency_cooldown"`
+	AccountAIMDDecreaseCooldownMs  int  `mapstructure:"account_aimd_decrease_cooldown_ms"`
+	AccountAIMDIncreaseIntervalMs  int  `mapstructure:"account_aimd_increase_interval_ms"`
 
 	// MinOutputTokens is the minimum max_output_tokens used when
 	// converting Chat Completions or Anthropic requests to Responses.
@@ -1092,6 +1096,9 @@ type GatewayConfig struct {
 	GeminiCachedContentMaxTTLSeconds int `mapstructure:"gemini_cached_content_max_ttl_seconds"`
 	// ConnectionPoolIsolation: 上游连接池隔离策略（proxy/account/account_proxy）
 	ConnectionPoolIsolation string `mapstructure:"connection_pool_isolation"`
+	// ConnectionPoolIndependentSizing: 使用独立的 max_* 连接池配置，不再由账号并发数覆盖。
+	// 默认关闭以保留旧行为；开启不改变账号隔离、调度槽位或 AIMD 请求额度。
+	ConnectionPoolIndependentSizing bool `mapstructure:"connection_pool_independent_sizing"`
 	// ForceCodexCLI: 强制将 OpenAI `/v1/responses` 请求按 Codex CLI 处理。
 	// 用于网关未透传/改写 User-Agent 时的兼容兜底（默认关闭，避免影响其他客户端）。
 	ForceCodexCLI bool `mapstructure:"force_codex_cli"`
@@ -2132,7 +2139,11 @@ func configureConfigSource(setConfigFile, addConfigPath func(string)) {
 
 func setDefaults() {
 	viper.SetDefault("run_mode", RunModeStandard)
+	viper.SetDefault("gateway.prefix_affinity_enabled", false)
 	viper.SetDefault("gateway.account_aimd_enabled", false)
+	viper.SetDefault("gateway.account_aimd_concurrency_cooldown", false)
+	viper.SetDefault("gateway.account_aimd_decrease_cooldown_ms", 10000)
+	viper.SetDefault("gateway.account_aimd_increase_interval_ms", 10000)
 	viper.SetDefault("gateway.min_output_tokens", 128)
 	viper.SetDefault("simple_mode.auto_create_default_groups", true)
 	viper.SetDefault("simple_mode_key_rate_limit_enabled", false)
@@ -2639,6 +2650,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.gemini_debug_response_headers", false)
 	viper.SetDefault("gateway.gemini_cached_content_max_ttl_seconds", 86400)
 	viper.SetDefault("gateway.connection_pool_isolation", ConnectionPoolIsolationAccountProxy)
+	viper.SetDefault("gateway.connection_pool_independent_sizing", false)
 	// HTTP 上游连接池配置（针对 5000+ 并发用户优化）
 	viper.SetDefault("gateway.max_idle_conns", 2560)          // 最大空闲连接总数（高并发场景可调大）
 	viper.SetDefault("gateway.max_idle_conns_per_host", 120)  // 每主机最大空闲连接（HTTP/2 场景默认）

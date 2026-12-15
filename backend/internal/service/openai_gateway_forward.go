@@ -20,6 +20,13 @@ import (
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	ctx = s.withConcurrencyCooldownPolicy(ctx, c)
+	result, err := s.forward(ctx, c, account, body)
+	s.observeAccountWindow(ctx, account, result, err)
+	return result, err
+}
+
+func (s *OpenAIGatewayService) forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {

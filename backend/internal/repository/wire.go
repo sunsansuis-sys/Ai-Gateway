@@ -23,7 +23,13 @@ func ProvideConcurrencyCache(rdb *redis.Client, cfg *config.Config) service.Conc
 	if waitTTLSeconds <= 0 {
 		waitTTLSeconds = cfg.Gateway.ConcurrencySlotTTLMinutes * 60
 	}
-	return NewConcurrencyCache(rdb, cfg.Gateway.ConcurrencySlotTTLMinutes, waitTTLSeconds)
+	return NewConcurrencyCacheWithAIMD(
+		rdb,
+		cfg.Gateway.ConcurrencySlotTTLMinutes,
+		waitTTLSeconds,
+		cfg.Gateway.AccountAIMDDecreaseCooldownMs,
+		cfg.Gateway.AccountAIMDIncreaseIntervalMs,
+	)
 }
 
 // ProvideGitHubReleaseClient 创建 GitHub Release 客户端
@@ -119,6 +125,7 @@ var ProviderSet = wire.NewSet(
 	NewOpenAI403CounterCache,
 	NewInternal500CounterCache,
 	ProvideConcurrencyCache,
+	NewPaymentRefundAttemptRepository,
 	ProvideSessionLimitCache,
 	NewRPMCache,
 	NewUserRPMCache,

@@ -198,12 +198,12 @@ const form = reactive({
   force: false,
 })
 
-// In REFUND_REQUESTED / REFUND_PENDING status, refund_amount is requested/pending, not actually refunded.
-// Only PARTIALLY_REFUNDED / REFUNDED have real refund amounts.
+// A successful refund timestamp preserves the cumulative amount across continuation failures.
+// Legacy requested/pending amounts without a success timestamp are not settled refunds.
 const actuallyRefunded = computed(() => {
   if (!props.order) return 0
   const s = props.order.status
-  if (s === 'PARTIALLY_REFUNDED' || s === 'REFUNDED') return props.order.refund_amount || 0
+  if (props.order.refund_at || s === 'PARTIALLY_REFUNDED' || s === 'REFUNDED') return props.order.refund_amount || 0
   return 0
 })
 

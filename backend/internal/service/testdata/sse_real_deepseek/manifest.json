@@ -1,0 +1,32 @@
+[
+  {
+    "name": "text",
+    "source_sha256": "5a08c0a7a89a3cba4eaa65ac34d045cc0b60b157021b4fad13c3677aeba31cf4",
+    "fixture_sha256": "be81ab0f5ce516685b731dd99d2cc1549a4cc76608524b941f099560df8a6071",
+    "input_tokens": 11,
+    "output_tokens": 4,
+    "cached_tokens": 0,
+    "data_events": 7,
+    "text": "SSE sample OK"
+  },
+  {
+    "name": "unicode",
+    "source_sha256": "e52107881d29481f070a3afe4e3c278bd6b2e7ad46064bf685ea92f390a2c87c",
+    "fixture_sha256": "d6b1a41446edb9b7f68bdcfb9e61391d784d1bad9e6a84ba7563e6134850e053",
+    "input_tokens": 27,
+    "output_tokens": 15,
+    "cached_tokens": 0,
+    "data_events": 18,
+    "text": "{\"text\": \"这是一个合成示例。\\n他说：“你好”。\"}"
+  },
+  {
+    "name": "multi_turn",
+    "source_sha256": "b9fe737c8fa0a6b68115cba6bd7b80f36f5165231699d9a9305c3b6e707913cb",
+    "fixture_sha256": "b998214fa1fc2d1c3b6a04f2ffcd9d12643e0d164921699e68d0ca0c0acf02aa",
+    "input_tokens": 29,
+    "output_tokens": 1,
+    "cached_tokens": 0,
+    "data_events": 4,
+    "text": "17"
+  }
+]

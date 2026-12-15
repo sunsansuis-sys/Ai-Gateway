@@ -1,0 +1,8 @@
+data: {"id":"sample-multi_turn","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-multi_turn","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"17"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-multi_turn","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":29,"completion_tokens":1,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":29}}
+
+data: [DONE]
+

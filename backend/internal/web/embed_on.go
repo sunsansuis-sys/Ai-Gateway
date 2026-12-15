@@ -281,7 +281,7 @@ func injectSiteTitle(html, settingsJSON []byte) []byte {
 	var cfg struct {
 		SiteName string `json:"site_name"`
 	}
-	if err := json.Unmarshal(settingsJSON, &cfg); err != nil || cfg.SiteName == "" {
+	if err := json.Unmarshal(settingsJSON, &cfg); err != nil || cfg.SiteName == "" || cfg.SiteName == "Sub2API" {
 		return html
 	}
 

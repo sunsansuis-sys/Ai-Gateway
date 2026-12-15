@@ -49,7 +49,7 @@ func bedrockSchedulingModelKey(ctx context.Context, account *Account, forwardMod
 //
 // Bedrock 的限流额度按（AWS 账号、源区域、推理配置、模型）计算，而一个 Bedrock 账号固定了
 // AWS 凭证、区域与推理配置，所以 429 只冷却本次请求的模型；模型未知时交回通用的账号级兜底。
-func (s *RateLimitService) handleBedrockUpstreamError(ctx context.Context, account *Account, statusCode int, upstreamMsg string, modelKey string) (handled bool, shouldDisable bool) {
+func (s *RateLimitService) handleBedrockUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, upstreamMsg string, modelKey string) (handled bool, shouldDisable bool) {
 	switch statusCode {
 	case http.StatusBadRequest:
 		if isBedrockAccountBlockedMessage(upstreamMsg) {
@@ -68,20 +68,28 @@ func (s *RateLimitService) handleBedrockUpstreamError(ctx context.Context, accou
 		if modelKey == "" {
 			return false, false
 		}
-		s.applyBedrockModelThrottle(ctx, account, modelKey)
+		s.applyBedrockModelThrottle(ctx, account, headers, modelKey)
 		return true, false
 	}
 	return false, false
 }
 
-// applyBedrockModelThrottle 按 429 默认回避配置冷却 (账号, 模型)；回避关闭时不写任何状态。
-func (s *RateLimitService) applyBedrockModelThrottle(ctx context.Context, account *Account, modelKey string) {
-	cooldown, enabled := s.get429FallbackCooldown(ctx, account)
-	if !enabled {
-		slog.Info("bedrock_throttling_cooldown_ignored", "account_id", account.ID, "model", modelKey)
-		return
+// applyBedrockModelThrottle 优先遵守上游显式 Retry-After/reset 指令，否则按 429 默认回避配置冷却 (账号, 模型)；回避关闭且无显式指令时不写任何状态。
+func (s *RateLimitService) applyBedrockModelThrottle(ctx context.Context, account *Account, headers http.Header, modelKey string) {
+	now := time.Now()
+	resetAt, _, hasExplicit := parseExplicit429ResetTime(headers, now)
+	if !hasExplicit {
+		cooldown, enabled := s.get429FallbackCooldown(ctx, account)
+		if !enabled {
+			slog.Info("bedrock_throttling_cooldown_ignored", "account_id", account.ID, "model", modelKey)
+			return
+		}
+		resetAt = now.Add(cooldown)
 	}
-	resetAt := time.Now().Add(cooldown)
+	if existing := account.modelRateLimitResetAt(modelKey); existing != nil && existing.After(resetAt) {
+		resetAt = *existing
+	}
+	setAccountModelRateLimitSnapshot(account, modelKey, resetAt, bedrockThrottlingReason, now)
 	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, resetAt, bedrockThrottlingReason); err != nil {
 		slog.Warn("bedrock_throttling_set_model_rate_limit_failed", "account_id", account.ID, "model", modelKey, "error", err)
 		return

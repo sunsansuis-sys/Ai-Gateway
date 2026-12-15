@@ -2891,12 +2891,20 @@ func validateGPT61RawEffort(body []byte, model string) error {
 	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" {
 		return nil
 	}
-	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
-		if err := openai.ValidateGPT61ReasoningEffort(model, gjson.GetBytes(body, path).String()); err != nil {
+	var earlyError error
+	fields := scanOpenAIReasoningValidation(body, func(value gjson.Result) bool {
+		earlyError = openai.ValidateGPT61ReasoningEffort(model, value.String())
+		return earlyError != nil
+	})
+	if earlyError != nil {
+		return earlyError
+	}
+	for _, value := range []gjson.Result{fields.reasoningEffort, fields.flatEffort, fields.outputEffort} {
+		if err := openai.ValidateGPT61ReasoningEffort(model, value.String()); err != nil {
 			return err
 		}
 	}
-	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(gjson.GetBytes(body, "model").String())
+	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(fields.model.String())
 	for _, effort := range []string{"none", "minimal"} {
 		if strings.HasSuffix(strings.ToLower(requestedModel), "-"+effort) {
 			return openai.ValidateGPT61ReasoningEffort(model, effort)

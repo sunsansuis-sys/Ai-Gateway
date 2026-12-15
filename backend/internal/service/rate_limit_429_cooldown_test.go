@@ -150,3 +150,22 @@ func TestHandle429_FallbackUsesDefaultSecondsWhenSettingServiceMissing(t *testin
 	require.Equal(t, int64(44), accountRepo.lastRateLimitID)
 	require.True(t, !accountRepo.lastRateLimitReset.Before(before.Add(5*time.Second)) && !accountRepo.lastRateLimitReset.After(after.Add(5*time.Second)))
 }
+
+func TestHandle429ConcurrencyPolicyIntegration(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		repo := &rateLimit429AccountRepoStub{}
+		svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		ctx := context.Background()
+		feedback := &policyFeedback{handled: true}
+		if enabled {
+			ctx = context.WithValue(ctx, concurrencyCooldownKey{}, feedback)
+		}
+		svc.handle429(ctx, &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 16}, http.Header{}, []byte(`{"error":{"code":"concurrency_limit_exceeded"}}`))
+		if enabled {
+			require.Zero(t, repo.rateLimitCalls)
+			require.Equal(t, 1, feedback.calls)
+		} else {
+			require.Equal(t, 1, repo.rateLimitCalls)
+		}
+	}
+}

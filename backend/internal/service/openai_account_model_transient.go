@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,7 @@ type openAIAccountModelTransientEntry struct {
 	lastFailure   time.Time
 	blockUntil    time.Time
 	lastTouched   time.Time
+	probe         *transientProbe
 }
 
 type openAIAccountModelTransientDecision struct {
@@ -104,6 +106,7 @@ func (s *openAIAccountModelTransientState) recordFailure(accountID int64, model 
 		entry.failureStreak = 0
 		entry.blockUntil = time.Time{}
 	}
+	entry.finishProbe()
 	entry.failureStreak++
 	entry.lastFailure = now
 	entry.lastTouched = now
@@ -134,11 +137,38 @@ func (s *openAIAccountModelTransientState) recordSuccess(accountID int64, model 
 		return
 	}
 	s.mu.Lock()
+	entry := s.entries[key]
+	entry.finishProbe()
 	delete(s.entries, key)
 	s.mu.Unlock()
 }
 
+// Each failover selection carries its own ticket. The scheduler can check
+// the same account multiple times before and after acquiring its slot.
+type transientProbe struct {
+	done chan struct{}
+}
+
+type transientProbeKey struct{}
+
+// WithOpenAITransientProbe scopes one short-cooldown probe to a single
+// scheduler pass after a 503 has exhausted the normal alternatives.
+func WithOpenAITransientProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, transientProbeKey{}, &transientProbe{})
+}
+
+func (e *openAIAccountModelTransientEntry) finishProbe() {
+	if e.probe != nil {
+		close(e.probe.done)
+		e.probe = nil
+	}
+}
+
 func (s *openAIAccountModelTransientState) isBlocked(accountID int64, model string, now time.Time) bool {
+	return s.blockedForSelection(context.Background(), accountID, model, now)
+}
+
+func (s *openAIAccountModelTransientState) blockedForSelection(ctx context.Context, accountID int64, model string, now time.Time) bool {
 	key, ok := openAIAccountModelTransientKey(accountID, model)
 	if s == nil || !ok {
 		return false
@@ -154,12 +184,48 @@ func (s *openAIAccountModelTransientState) isBlocked(accountID int64, model stri
 		return false
 	}
 	if !entry.lastFailure.IsZero() && now.Sub(entry.lastFailure) > openAIModelTransientStreakTTL {
+		entry.finishProbe()
 		delete(s.entries, key)
 		return false
 	}
 	entry.lastTouched = now
 	s.entries[key] = entry
-	return !entry.blockUntil.IsZero() && now.Before(entry.blockUntil)
+	if !now.Before(entry.blockUntil) {
+		return false
+	}
+	// Allow a single early half-open attempt only during a short cooldown.
+	// Never shorten the long backoff, or release a second probe on cancellation.
+	probe, _ := ctx.Value(transientProbeKey{}).(*transientProbe)
+	if probe == nil || entry.failureStreak != 2 || now.Sub(entry.lastFailure) < time.Second || ctx.Err() != nil {
+		return true
+	}
+	if entry.probe == nil && probe.done == nil {
+		probe.done = make(chan struct{})
+		entry.probe = probe
+		s.entries[key] = entry
+	}
+	if entry.probe == probe {
+		return false
+	}
+	if entry.probe == nil || probe.done != nil {
+		return true
+	}
+	// A concurrent failover may arrive just before the first stream ends.
+	// Wait briefly for its outcome without holding the state lock.
+	done := entry.probe.done
+	s.mu.Unlock()
+	timer := time.NewTimer(350 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-done:
+		s.mu.Lock()
+		latest, exists := s.entries[key]
+		return ctx.Err() != nil || (exists && now.Before(latest.blockUntil))
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	s.mu.Lock()
+	return true
 }
 
 func (s *openAIAccountModelTransientState) size() int {
@@ -186,6 +252,8 @@ func (s *openAIAccountModelTransientState) evictOldestLocked() {
 		}
 	}
 	if found {
+		entry := s.entries[oldestKey]
+		entry.finishProbe()
 		delete(s.entries, oldestKey)
 	}
 }

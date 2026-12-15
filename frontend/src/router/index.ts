@@ -726,6 +726,12 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/orders/external-refunds',
+    name: 'AdminExternalRefunds',
+    component: () => import('@/views/admin/orders/AdminExternalRefundsView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, requiresPayment: true, title: 'External Refund Review', titleKey: 'nav.externalRefunds' }
+  },
+  {
     path: '/admin/orders/plans',
     name: 'AdminPaymentPlans',
     component: () => import('@/views/admin/orders/AdminPaymentPlansView.vue'),

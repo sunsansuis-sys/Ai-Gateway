@@ -3614,3 +3614,7 @@ func (s *oauthPendingFlowEmailCacheStub) IncrNotifyVerifyCodeAttempts(context.Co
 func (s *oauthPendingFlowEmailCacheStub) ConsumePasswordResetToken(context.Context, string, string) (bool, error) {
 	return false, nil
 }
+
+func (r *oauthPendingFlowRedeemCodeRepo) MarkAdminAdjustmentApplied(context.Context, int64, float64) error {
+	return errors.New("not implemented")
+}

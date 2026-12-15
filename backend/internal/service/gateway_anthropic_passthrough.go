@@ -645,17 +645,26 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 		return
 	}
 
+	// Reuse the event discriminator and usage nodes across event-specific parsing
+	// and provider normalization. Keep gjson's tolerant/duplicate-key semantics.
 	parsed := gjson.Parse(data)
-	switch parsed.Get("type").String() {
+	eventType := parsed.Get("type")
+	topUsage := parsed.Get("usage")
+	var messageUsage gjson.Result
+	if eventType.String() == "message_start" || !topUsage.Exists() || topUsage.Type == gjson.Null {
+		messageUsage = parsed.Get("message.usage")
+	}
+
+	switch eventType.String() {
 	case "message_start":
-		msgUsage := parsed.Get("message.usage")
+		msgUsage := messageUsage
 		if msgUsage.Exists() {
 			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
 
 			mergeRawAnthropicCacheCreationUsage(msgUsage, usage)
 		}
 	case "message_delta":
-		deltaUsage := parsed.Get("usage")
+		deltaUsage := topUsage
 		if deltaUsage.Exists() {
 			if v := deltaUsage.Get("input_tokens").Int(); v > 0 {
 				usage.InputTokens = int(v)
@@ -666,9 +675,9 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 			mergeRawAnthropicCacheCreationUsage(deltaUsage, usage)
 		}
 	default:
-		usageNode := parsed.Get("usage")
+		usageNode := topUsage
 		if !usageNode.Exists() || usageNode.Type == gjson.Null {
-			usageNode = parsed.Get("message.usage")
+			usageNode = messageUsage
 		}
 		mergeRawAnthropicCacheCreationUsage(usageNode, usage)
 	}
@@ -678,12 +687,12 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 	// uncached input. prompt_tokens remains the total in both events. Normalize
 	// to ClaudeUsage's mutually-exclusive buckets so downstream billing does not
 	// subtract cache tokens from an already-uncached value.
-	usageNode := parsed.Get("usage")
-	if parsed.Get("type").String() == "message_start" {
-		usageNode = parsed.Get("message.usage")
+	usageNode := topUsage
+	if eventType.String() == "message_start" {
+		usageNode = messageUsage
 	}
 	if !usageNode.Exists() || usageNode.Type == gjson.Null {
-		usageNode = parsed.Get("message.usage")
+		usageNode = messageUsage
 	}
 	for _, path := range []string{"cache_read_input_tokens", "cached_tokens", "prompt_tokens_details.cached_tokens", "prompt_cache_hit_tokens"} {
 		if value := usageNode.Get(path); value.Exists() && value.Type != gjson.Null {

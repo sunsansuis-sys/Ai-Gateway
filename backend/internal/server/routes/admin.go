@@ -834,6 +834,7 @@ func registerAffiliateRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		affiliates.GET("/invites", h.Admin.Affiliate.ListInviteRecords)
 		affiliates.GET("/rebates", h.Admin.Affiliate.ListRebateRecords)
 		affiliates.GET("/transfers", h.Admin.Affiliate.ListTransferRecords)
+		affiliates.POST("/sources/:source_type/:source_id/revoke", h.Admin.Affiliate.RevokeCreditSource)
 
 		users := affiliates.Group("/users")
 		{

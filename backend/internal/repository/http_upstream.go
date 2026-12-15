@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/gatewaytiming"
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/mod/semver"
@@ -159,7 +160,7 @@ type openAIHTTP2FallbackState struct {
 // 5. 仅回收空闲客户端，避免中断活跃请求
 // 6. HTTP/2 多路复用，连接上限不等于并发请求上限
 // 7. 代理变更时清空旧连接池，避免复用错误代理
-// 8. 账号并发数与连接池上限对应（账号隔离策略下）
+// 8. 可独立配置连接池上限；账号请求并发仍由调度层限制
 type httpUpstreamService struct {
 	cfg     *config.Config                  // 全局配置
 	mu      sync.RWMutex                    // 保护 clients map 的读写锁
@@ -190,7 +191,7 @@ func NewHTTPUpstream(cfg *config.Config) service.HTTPUpstream {
 //   - req: HTTP 请求对象
 //   - proxyURL: 代理地址，空字符串表示直连
 //   - accountID: 账户 ID，用于账户级隔离
-//   - accountConcurrency: 账户并发限制，用于动态调整连接池大小
+//   - accountConcurrency: 账户配置并发数，仅兼容模式用于连接池大小，不是请求准入许可
 //
 // 返回:
 //   - *http.Response: HTTP 响应（Body 已包装，关闭时自动更新计数）
@@ -310,7 +311,9 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 		drainTimeout = drainTimeouts[0]
 	}
 	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
-	resp, err := servertiming.Do(client, req.WithContext(ctx))
+	tracedReq, finishTiming := gatewaytiming.TraceHTTP(req.WithContext(ctx))
+	resp, err := servertiming.Do(client, tracedReq)
+	finishTiming()
 	if err != nil {
 		cancel()
 		return resp, err
@@ -954,7 +957,9 @@ func (s *httpUpstreamService) clientIdleTTL() time.Duration {
 }
 
 // resolvePoolSettings 解析连接池配置
-// 根据隔离策略和账户并发数动态调整连接池参数
+// 独立模式只使用连接池配置，避免账号并发配置变动导致 Transport 重建。
+// accountConcurrency 保留用于兼容旧调用方，不承担请求准入限制；HTTP/2
+// 的连接数也不能代表并发流数。账号额度/AIMD/槽位释放仍由调用方负责。
 //
 // 参数:
 //   - isolation: 隔离模式
@@ -964,10 +969,13 @@ func (s *httpUpstreamService) clientIdleTTL() time.Duration {
 //   - poolSettings: 连接池配置
 //
 // 说明:
-//   - 账户隔离模式下，连接池大小与账户并发数对应
-//   - 这确保了单账户不会占用过多连接资源
+//   - 默认兼容旧行为：账户隔离模式下按账号并发数配置连接池
+//   - 独立模式下 max_* 是每个 Transport 的资源限制，不是进程全局总量
 func (s *httpUpstreamService) resolvePoolSettings(isolation string, accountConcurrency int) poolSettings {
 	settings := defaultPoolSettings(s.cfg)
+	if s.cfg != nil && s.cfg.Gateway.ConnectionPoolIndependentSizing {
+		return settings
+	}
 	// 账户隔离模式下，根据账户并发数调整连接池大小
 	if (isolation == config.ConnectionPoolIsolationAccount || isolation == config.ConnectionPoolIsolationAccountProxy) && accountConcurrency > 0 {
 		settings.maxIdleConns = accountConcurrency
@@ -1463,6 +1471,8 @@ func enableHTTP2KeepAlive(transport *http.Transport, protocolMode string) (*http
 //   - socks5: SOCKS5 代理，使用 SOCKS5ProxyDialer（SOCKS5 隧道 + utls 握手）
 func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (*http.Transport, error) {
 	transport := &http.Transport{
+		DialContext:           newUpstreamDialer().DialContext,
+		TLSHandshakeTimeout:   defaultUpstreamTLSHandshakeTimeout,
 		MaxIdleConns:          settings.maxIdleConns,
 		MaxIdleConnsPerHost:   settings.maxIdleConnsPerHost,
 		MaxConnsPerHost:       settings.maxConnsPerHost,
@@ -1476,7 +1486,7 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 	if proxyURL == nil {
 		// 直连：使用 TLSFingerprintDialer
 		slog.Debug("tls_fingerprint_transport_direct")
-		dialer := tlsfingerprint.NewDialer(profile, nil)
+		dialer := tlsfingerprint.NewDialer(profile, newUpstreamDialer().DialContext)
 		transport.DialTLSContext = dialer.DialTLSContext
 	} else {
 		scheme := strings.ToLower(proxyURL.Scheme)

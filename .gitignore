@@ -1,6 +1,8 @@
 # 本地杂项文档、测试数据和外部项目副本
 /docs-local/
 .codex
+__pycache__/
+*.py[co]
 
 # ===================
 # Go 后端
@@ -135,6 +137,8 @@ vite.config.js
 docs/*
 !docs/agent-resource-safety.md
 !docs/moego-json-batching.md
+!docs/request-timing.md
+!docs/ai-gateway.md
 !docs/admin-api-keys.md
 !docs/mcp.md
 !docs/PAYMENT.md

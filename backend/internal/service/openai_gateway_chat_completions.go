@@ -96,10 +96,9 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	ctx = s.withConcurrencyCooldownPolicy(ctx, c)
 	result, err := s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
-	if s.cfg != nil && s.cfg.Gateway.AccountAIMDEnabled && account != nil && account.Concurrency > 0 && ctx.Err() == nil {
-		s.observeAccountWindow(ctx, account, result, err)
-	}
+	s.observeAccountWindow(ctx, account, result, err)
 	return result, err
 }
 

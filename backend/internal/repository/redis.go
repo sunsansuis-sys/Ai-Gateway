@@ -32,15 +32,16 @@ func InitRedis(cfg *config.Config) *redis.Client {
 // 从配置文件读取连接池和超时参数，支持生产环境调优
 func buildRedisOptions(cfg *config.Config) *redis.Options {
 	opts := &redis.Options{
-		Addr:         cfg.Redis.Address(),
-		Username:     cfg.Redis.Username,
-		Password:     cfg.Redis.Password,
-		DB:           cfg.Redis.DB,
-		DialTimeout:  time.Duration(cfg.Redis.DialTimeoutSeconds) * time.Second,  // 建连超时
-		ReadTimeout:  time.Duration(cfg.Redis.ReadTimeoutSeconds) * time.Second,  // 读取超时
-		WriteTimeout: time.Duration(cfg.Redis.WriteTimeoutSeconds) * time.Second, // 写入超时
-		PoolSize:     cfg.Redis.PoolSize,                                         // 连接池大小
-		MinIdleConns: cfg.Redis.MinIdleConns,                                     // 最小空闲连接
+		Addr:                  cfg.Redis.Address(),
+		Username:              cfg.Redis.Username,
+		Password:              cfg.Redis.Password,
+		DB:                    cfg.Redis.DB,
+		DialTimeout:           time.Duration(cfg.Redis.DialTimeoutSeconds) * time.Second,  // 建连超时
+		ReadTimeout:           time.Duration(cfg.Redis.ReadTimeoutSeconds) * time.Second,  // 读取超时
+		WriteTimeout:          time.Duration(cfg.Redis.WriteTimeoutSeconds) * time.Second, // 写入超时
+		ContextTimeoutEnabled: true,                                                       // 使短上下文超时（如 AIMD 200ms 保护）作用于连接读写截止点
+		PoolSize:              cfg.Redis.PoolSize,                                         // 连接池大小
+		MinIdleConns:          cfg.Redis.MinIdleConns,                                     // 最小空闲连接
 	}
 
 	if cfg.Redis.EnableTLS {

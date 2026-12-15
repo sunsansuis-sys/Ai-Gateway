@@ -510,6 +510,10 @@ func (e *EasyPay) VerifyNotification(_ context.Context, rawBody string, _ map[st
 }
 
 func (e *EasyPay) Refund(ctx context.Context, req payment.RefundRequest) (*payment.RefundResponse, error) {
+	// Capability note: legacy easypay-style gateways accept no caller-supplied
+	// refund number; dedup is inherently per (out_trade_no, money), so a retried
+	// attempt with identical amount is channel-idempotent already. req.RefundNo
+	// is therefore intentionally unused here.
 	// Compatible gateways disagree on refund codes. Keep the existing default
 	// unless this instance explicitly selects a zero-success refund protocol.
 	successCode := easypayCodeSuccess

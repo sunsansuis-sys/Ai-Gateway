@@ -529,6 +529,48 @@ func (s *adminServiceImpl) BatchUpdateLimits(ctx context.Context, userIDs []int6
 }
 
 func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, balance float64, operation string, notes string) (*User, error) {
+	originalCtx := ctx
+	var tx *dbent.Tx
+	if s.entClient != nil {
+		var err error
+		tx, err = s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		ctx = dbent.NewTxContext(ctx, tx)
+	}
+	op, _ := ctx.Value(adminBalanceOperationKey{}).(adminBalanceOperation)
+	if tx != nil && op.Key != "" {
+		key := HashIdempotencyKey(fmt.Sprintf("%d:%s", op.ActorID, op.Key))
+		payloadBytes, _ := json.Marshal([]any{userID, balance, operation, notes})
+		payload := string(payloadBytes)
+		if _, err := tx.Client().ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, key); err != nil {
+			return nil, err
+		}
+		rows, err := tx.Client().QueryContext(ctx, `SELECT payload FROM admin_balance_operations WHERE operation_key=$1`, key)
+		if err != nil {
+			return nil, err
+		}
+		var existing string
+		found := rows.Next()
+		if found {
+			err = rows.Scan(&existing)
+		}
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			if existing != payload {
+				return nil, ErrIdempotencyKeyConflict
+			}
+			return s.userRepo.GetByID(ctx, userID)
+		}
+		if _, err := tx.Client().ExecContext(ctx, `INSERT INTO admin_balance_operations(operation_key,payload,user_id) VALUES($1,$2,$3)`, key, payload, userID); err != nil {
+			return nil, err
+		}
+	}
 	// 余额调整必须走原子接口：先读后整行写回会把并发的计费扣款覆盖掉。
 	var (
 		change BalanceChange
@@ -557,26 +599,12 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 	}
 
 	balanceDiff := change.New - change.Old
-	if s.authCacheInvalidator != nil && balanceDiff != 0 {
-		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
-	}
-	s.tryAccrueAffiliateRebateForAdminRecharge(ctx, userID, operation, balance)
-
-	if s.billingCacheService != nil {
-		go func() {
-			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, userID); err != nil {
-				logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
-			}
-		}()
-	}
 
 	if balanceDiff != 0 {
 		code, err := GenerateRedeemCode()
 		if err != nil {
 			logger.LegacyPrintf("service.admin", "failed to generate adjustment redeem code: %v", err)
-			return user, nil
+			return nil, err
 		}
 
 		adjustmentRecord := &RedeemCode{
@@ -590,30 +618,47 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 		now := time.Now()
 		adjustmentRecord.UsedAt = &now
 
+		// 调整记录必须先持久化：返利以该记录 ID 作为来源与发放幂等键；
+		// 记录或返利创建失败时回滚原余额调整。
 		if err := s.redeemCodeRepo.Create(ctx, adjustmentRecord); err != nil {
-			logger.LegacyPrintf("service.admin", "failed to create balance adjustment redeem code: %v", err)
+			return nil, err
+		}
+		if tx != nil && op.ActorID > 0 {
+			if _, err := tx.Client().ExecContext(ctx, `UPDATE affiliate_credit_sources SET actor_id=$1 WHERE source_type='admin_adjustment' AND source_id=$2`, op.ActorID, adjustmentRecord.ID); err != nil {
+				return nil, err
+			}
+		}
+		if operation == "add" && balance > 0 && s.settingService != nil && s.affiliateService != nil && s.settingService.IsAffiliateAdminRechargeEnabled(ctx) {
+			sourceCtx := ContextWithAffiliateSource(ctx, AffiliateSource{Type: "admin_adjustment", ID: adjustmentRecord.ID})
+			if _, err := s.affiliateService.AccrueInviteRebate(sourceCtx, userID, balance); err != nil {
+				return nil, err
+			}
 		}
 	}
 
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+
+	ctx = originalCtx
+
+	if s.authCacheInvalidator != nil && balanceDiff != 0 {
+		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
+	}
+
+	if s.billingCacheService != nil {
+		go func() {
+			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, userID); err != nil {
+				logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
+			}
+		}()
+	}
+
 	return user, nil
-}
-
-func (s *adminServiceImpl) tryAccrueAffiliateRebateForAdminRecharge(ctx context.Context, userID int64, operation string, amount float64) {
-	if operation != "add" || amount <= 0 || s.settingService == nil || s.affiliateService == nil {
-		return
-	}
-	if !s.settingService.IsAffiliateAdminRechargeEnabled(ctx) {
-		return
-	}
-
-	rebate, err := s.affiliateService.AccrueInviteRebate(ctx, userID, amount)
-	if err != nil {
-		logger.LegacyPrintf("service.admin", "affiliate rebate failed for admin recharge: user_id=%d amount=%.8f err=%v", userID, amount, err)
-		return
-	}
-	if rebate > 0 {
-		logger.LegacyPrintf("service.admin", "affiliate rebate accrued for admin recharge: user_id=%d amount=%.8f rebate=%.8f", userID, amount, rebate)
-	}
 }
 
 func (s *adminServiceImpl) GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string) ([]APIKey, int64, error) {

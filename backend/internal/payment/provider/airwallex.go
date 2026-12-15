@@ -273,8 +273,12 @@ func (a *Airwallex) Refund(ctx context.Context, req payment.RefundRequest) (*pay
 		return nil, fmt.Errorf("airwallex auth: %w", err)
 	}
 
+	requestID := airwallexDeterministicRequestID("refund", intentID, req.Amount)
+	if refundNo := strings.TrimSpace(req.RefundNo); refundNo != "" {
+		requestID = refundNo // stable per-attempt key: retry/recover dedupes at Airwallex
+	}
 	payload := airwallexCreateRefundRequest{
-		RequestID:       airwallexDeterministicRequestID("refund", intentID, req.Amount),
+		RequestID:       requestID,
 		PaymentIntentID: intentID,
 		Amount:          newAirwallexRequestAmount(amount),
 		Reason:          strings.TrimSpace(req.Reason),
@@ -302,21 +306,70 @@ func (a *Airwallex) Refund(ctx context.Context, req payment.RefundRequest) (*pay
 
 func (a *Airwallex) QueryRefund(ctx context.Context, req payment.RefundQueryRequest) (*payment.RefundResponse, error) {
 	refundID := strings.TrimSpace(req.RefundID)
-	if refundID == "" {
-		return nil, fmt.Errorf("airwallex query refund: missing refund id")
+	if refundID == "" && (req.RefundNo == "" || req.TradeNo == "") {
+		return nil, payment.ErrRefundQueryInconclusive
 	}
 	token, err := a.accessToken(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("airwallex auth: %w", err)
 	}
 	var resp airwallexRefund
-	if err := a.doJSON(ctx, http.MethodGet, "/pa/refunds/"+url.PathEscape(refundID), token, nil, &resp); err != nil {
-		return nil, fmt.Errorf("airwallex query refund: %w", err)
+	if refundID != "" {
+		if err := a.doJSON(ctx, http.MethodGet, "/pa/refunds/"+url.PathEscape(refundID), token, nil, &resp); err != nil {
+			return nil, fmt.Errorf("airwallex query refund: %w", err)
+		}
+	} else {
+		found, complete, ambiguous := false, false, false
+		for page := 0; page < 10; page++ {
+			var list struct {
+				HasMore *bool             `json:"has_more"`
+				Items   []airwallexRefund `json:"items"`
+			}
+			path := fmt.Sprintf("/pa/refunds?payment_intent_id=%s&page_num=%d&page_size=100", url.QueryEscape(req.TradeNo), page)
+			if err := a.doJSON(ctx, http.MethodGet, path, token, nil, &list); err != nil {
+				return nil, fmt.Errorf("airwallex list refunds: %w", err)
+			}
+			if list.HasMore == nil {
+				return nil, payment.ErrRefundQueryInconclusive
+			}
+			for _, item := range list.Items {
+				if item.RequestID == "" {
+					ambiguous = true
+				}
+				if item.RequestID == req.RefundNo {
+					if found {
+						return nil, payment.ErrRefundIdentityMismatch
+					}
+					resp, found = item, true
+				}
+			}
+			if !*list.HasMore {
+				complete = true
+				break
+			}
+		}
+		if !complete {
+			return nil, payment.ErrRefundQueryInconclusive
+		}
+		if !found {
+			if ambiguous {
+				return nil, payment.ErrRefundQueryInconclusive
+			}
+			// List retention is bounded; absence alone cannot authorize a replay.
+			return nil, payment.ErrRefundQueryInconclusive
+		}
+		refundID = resp.ID
 	}
-	if strings.TrimSpace(resp.ID) == "" {
-		resp.ID = refundID
+	if resp.ID == "" || resp.ID != refundID || (req.TradeNo != "" && resp.PaymentIntentID != req.TradeNo) || (req.RefundNo != "" && resp.RequestID != req.RefundNo) {
+		return nil, payment.ErrRefundIdentityMismatch
 	}
-	return &payment.RefundResponse{RefundID: resp.ID, Status: airwallexRefundProviderStatus(resp.Status)}, nil
+	if req.Amount != "" {
+		want, err := decimal.NewFromString(req.Amount)
+		if err != nil || !want.Equal(resp.Amount) {
+			return nil, payment.ErrRefundIdentityMismatch
+		}
+	}
+	return &payment.RefundResponse{RefundID: resp.ID, RefundNo: req.RefundNo, Status: airwallexRefundProviderStatus(resp.Status)}, nil
 }
 
 func (a *Airwallex) CancelPayment(ctx context.Context, tradeNo string) error {

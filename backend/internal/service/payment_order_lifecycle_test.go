@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -863,4 +864,8 @@ func newPaymentOrderLifecycleTestClient(t *testing.T) *dbent.Client {
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
 	return client
+}
+
+func (r *paymentOrderLifecycleRedeemRepo) MarkAdminAdjustmentApplied(context.Context, int64, float64) error {
+	return errors.New("not implemented")
 }

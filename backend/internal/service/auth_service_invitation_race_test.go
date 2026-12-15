@@ -234,3 +234,7 @@ func TestAuthService_Register_InvitationCodeMissingWhenEnabled(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok, "被拒绝的注册不应产生用户")
 }
+
+func (r *raceSafeRedeemRepo) MarkAdminAdjustmentApplied(context.Context, int64, float64) error {
+	return errors.New("not implemented")
+}

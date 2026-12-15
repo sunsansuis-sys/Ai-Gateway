@@ -230,9 +230,18 @@ security:
 # 网关配置
 # =============================================================================
 gateway:
+  # Chat Completions API-key prefix preference; requires advanced scheduler.
+  # 4096-byte prefix, 10-minute TTL, at most 4096 records per group.
+  prefix_affinity_enabled: false
   # Chat Completions AIMD feedback. Enroll a finite-limit account by setting
   # concurrency:window:account:<id> to its starting window in Redis.
   account_aimd_enabled: false
+  # Opt-in: enrolled API-key Chat concurrency overloads use AIMD instead of fallback account cooldown.
+  account_aimd_concurrency_cooldown: false
+  # Deduplication window (ms) between consecutive AIMD multiplicative decreases (default 10000, min 200).
+  account_aimd_decrease_cooldown_ms: 10000
+  # Observation/pacing interval (ms) for AIMD additive increases and post-decrease recovery hold-off (default 10000, min 200).
+  account_aimd_increase_interval_ms: 10000
   # Minimum max_output_tokens when converting Chat Completions or Anthropic requests to Responses (minimum 16, default 128)
   # Chat Completions 或 Anthropic 请求转换为 Responses 时的最小 max_output_tokens（最小 16，默认 128）
   min_output_tokens: 128
@@ -301,6 +310,11 @@ gateway:
   # - account_proxy: Isolate by account+proxy combination (default, finest granularity)
   # - account_proxy: 按账户+代理组合隔离（默认，最细粒度）
   connection_pool_isolation: "account_proxy"
+  # 独立连接池大小：开启后 max_idle_conns / max_idle_conns_per_host /
+  # max_conns_per_host 不再被账号并发数覆盖。账号隔离和请求槽位不变。
+  # false 保留旧行为；true 适合灰度验证连接复用，调整后需重启服务。
+  # max_* 是每个隔离连接池的上限，不是全进程总量；0 max_conns_per_host 为无限制。
+  connection_pool_independent_sizing: false
   # Force Codex CLI mode: treat all /openai/v1/responses requests as Codex CLI.
   # 强制按 Codex CLI 处理 /openai/v1/responses 请求（用于网关未透传/改写 User-Agent 的兜底）。
   #

@@ -35,6 +35,19 @@ func (s *GatewayService) ForwardAsResponses(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
+	ctx = s.withConcurrencyCooldownPolicy(ctx, c)
+	result, err := s.forwardAsResponsesAnthropic(ctx, c, account, body, parsed)
+	s.observeAccountWindow(ctx, account, result, err)
+	return result, err
+}
+
+func (s *GatewayService) forwardAsResponsesAnthropic(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	parsed *ParsedRequest,
+) (*ForwardResult, error) {
 	startTime := time.Now()
 
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)

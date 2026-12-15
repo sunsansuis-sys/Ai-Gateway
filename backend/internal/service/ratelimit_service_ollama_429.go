@@ -57,8 +57,8 @@ func (s *RateLimitService) handleOllamaCloudUsage429(ctx context.Context, accoun
 
 	var shortReset time.Time
 	now := time.Now()
-	if d := retryAfter(headers, now); d > 0 {
-		shortReset = now.Add(d)
+	if explicitReset, _, ok := parseExplicit429ResetTime(headers, now); ok {
+		shortReset = explicitReset
 	} else if cooldown, enabled := s.get429FallbackCooldown(ctx, account); enabled {
 		shortReset = now.Add(cooldown)
 	} else {

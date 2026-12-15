@@ -425,7 +425,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		}
 	}
 	if account.IsBedrock() {
-		if handled, disable := s.handleBedrockUpstreamError(ctx, account, statusCode, upstreamMsg, firstRequestedModel(requestedModel)); handled {
+		if handled, disable := s.handleBedrockUpstreamError(ctx, account, statusCode, headers, upstreamMsg, firstRequestedModel(requestedModel)); handled {
 			return disable
 		}
 	}
@@ -1281,31 +1281,40 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 			return
 		}
 	}
+	now := time.Now()
+	explicitResetAt, explicitSource, hasValidExplicit := parseExplicit429ResetTime(headers, now)
+
 	// 1. OpenAI 平台：优先尝试解析 x-codex-* 响应头（用于 rate_limit_exceeded）
 	if account.Platform == PlatformOpenAI {
 		persistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
 		s.persistOpenAICodexSnapshot(ctx, account, headers)
 		notifyOpenAIAutoReset(account.ID)
 		if resetAt := s.calculateOpenAI429ResetTime(headers); resetAt != nil {
-			s.notifyAccountSchedulingBlocked(account, *resetAt, "429")
-			if err := s.accountRepo.SetRateLimited(ctx, account.ID, *resetAt); err != nil {
-				slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
+			targetReset := *resetAt
+			if hasValidExplicit && explicitResetAt.After(targetReset) {
+				targetReset = explicitResetAt
+			}
+			effectiveReset, ok := s.setAccountRateLimitedNeverShrink(ctx, account, targetReset, "429")
+			if !ok {
 				return
 			}
-			slog.Info("openai_account_rate_limited", "account_id", account.ID, "reset_at", *resetAt)
+			cooldownLogger(ctx).Info("openai_account_rate_limited", "account_id", account.ID, "reset_at", effectiveReset)
 			return
 		}
 	}
 
 	// 2. Anthropic 平台：尝试解析 per-window 头（5h / 7d），选择实际触发的窗口
 	if result := calculateAnthropic429ResetTime(headers); result != nil {
-		s.notifyAccountSchedulingBlocked(account, result.resetAt, "429")
-		if err := s.accountRepo.SetRateLimited(ctx, account.ID, result.resetAt); err != nil {
-			slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
+		targetReset := result.resetAt
+		if hasValidExplicit && explicitResetAt.After(targetReset) {
+			targetReset = explicitResetAt
+		}
+		effectiveReset, ok := s.setAccountRateLimitedNeverShrink(ctx, account, targetReset, "429")
+		if !ok {
 			return
 		}
 
-		// 更新 session window：优先使用 5h-reset 头精确计算，否则从 resetAt 反推
+		// 更新 session window：优先使用 5h-reset 头精确计算，否则从窗口 resetAt 反推
 		windowEnd := result.resetAt
 		if result.fiveHourReset != nil {
 			windowEnd = *result.fiveHourReset
@@ -1315,100 +1324,122 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 			slog.Warn("rate_limit_update_session_window_failed", "account_id", account.ID, "error", err)
 		}
 
-		slog.Info("anthropic_account_rate_limited", "account_id", account.ID, "reset_at", result.resetAt, "reset_in", time.Until(result.resetAt).Truncate(time.Second))
+		cooldownLogger(ctx).Info("anthropic_account_rate_limited", "account_id", account.ID, "reset_at", effectiveReset, "reset_in", time.Until(effectiveReset).Truncate(time.Second))
 		return
 	}
 
 	// 3. 尝试从响应头解析重置时间（Anthropic 聚合头，向后兼容）
-	resetTimestamp := headers.Get("anthropic-ratelimit-unified-reset")
-
-	// 4. 如果响应头没有，尝试从响应体解析（OpenAI usage_limit_reached, Gemini）
-	if resetTimestamp == "" {
-		switch account.Platform {
-		case PlatformOpenAI:
-			// 尝试解析 OpenAI 的 usage_limit_reached 错误
-			if resetAt := parseOpenAIRateLimitResetTime(responseBody); resetAt != nil {
-				resetTime := time.Unix(*resetAt, 0)
-				s.notifyAccountSchedulingBlocked(account, resetTime, "429")
-				if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetTime); err != nil {
-					slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
-					return
-				}
-				slog.Info("account_rate_limited", "account_id", account.ID, "platform", account.Platform, "reset_at", resetTime, "reset_in", time.Until(resetTime).Truncate(time.Second))
+	unifiedResetParseFailed := false
+	if resetTimestamp := firstNonEmptyHeaderValueCaseInsensitive(headers, "anthropic-ratelimit-unified-reset"); resetTimestamp != "" {
+		if unifiedReset, ok := parseAnthropicResetTimestamp(resetTimestamp, now, maxExplicitRateLimitResetAge); ok {
+			targetReset := unifiedReset
+			if hasValidExplicit && explicitResetAt.After(targetReset) {
+				targetReset = explicitResetAt
+			}
+			effectiveReset, saved := s.setAccountRateLimitedNeverShrink(ctx, account, targetReset, "429")
+			if !saved {
 				return
 			}
-		case PlatformGemini, PlatformAntigravity:
-			// 尝试解析 Gemini 格式（用于其他平台）
-			if resetAt := ParseGeminiRateLimitResetTime(responseBody); resetAt != nil {
-				resetTime := time.Unix(*resetAt, 0)
-				s.notifyAccountSchedulingBlocked(account, resetTime, "429")
-				if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetTime); err != nil {
-					slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
-					return
-				}
-				slog.Info("account_rate_limited", "account_id", account.ID, "platform", account.Platform, "reset_at", resetTime, "reset_in", time.Until(resetTime).Truncate(time.Second))
-				return
-			}
-		}
 
-		// Anthropic 平台：没有限流重置时间的 429 可能是非真实限流（如 Extra usage required），
-		// 不适合按 5h/7d 窗口长时间封禁；但完全不标记会导致账号永不冷却，
-		// 调度器让每个请求反复撞同一批持续 429 的账号（failover 预算被白白烧掉，
-		// 客户端稳定收到 429）。因此同样走可配置的秒级兜底回避，管理端可调大或关闭。
-		if account.Platform == PlatformAnthropic {
-			slog.Warn("rate_limit_429_no_reset_time",
-				"account_id", account.ID,
-				"platform", account.Platform,
-				"reason", "no rate limit reset time in headers, likely not a real rate limit")
-			s.apply429FallbackRateLimit(ctx, account, "anthropic_no_reset_time")
+			// 根据重置时间反推5h窗口
+			windowEnd := unifiedReset
+			windowStart := unifiedReset.Add(-5 * time.Hour)
+			if err := s.accountRepo.UpdateSessionWindow(ctx, account.ID, &windowStart, &windowEnd, "rejected"); err != nil {
+				slog.Warn("rate_limit_update_session_window_failed", "account_id", account.ID, "error", err)
+			}
+
+			cooldownLogger(ctx).Info("account_rate_limited", "account_id", account.ID, "reset_at", effectiveReset)
 			return
 		}
+		unifiedResetParseFailed = true
+		slog.Warn("rate_limit_reset_parse_failed", "account_id", account.ID, "platform", account.Platform)
+	}
 
-		// 其他平台：没有重置时间，使用可配置的秒级默认回避，避免误伤长时间不可调度。
-		s.apply429FallbackRateLimit(ctx, account, "no_reset_time")
+	// 4. 如果响应头没有专用窗口重置时间，尝试从响应体解析（OpenAI usage_limit_reached, Gemini）
+	switch account.Platform {
+	case PlatformOpenAI:
+		// 尝试解析 OpenAI 的 usage_limit_reached 错误
+		if resetAt := parseOpenAIRateLimitResetTime(responseBody); resetAt != nil {
+			resetTime := time.Unix(*resetAt, 0)
+			if hasValidExplicit && explicitResetAt.After(resetTime) {
+				resetTime = explicitResetAt
+			}
+			effectiveReset, ok := s.setAccountRateLimitedNeverShrink(ctx, account, resetTime, "429")
+			if !ok {
+				return
+			}
+			cooldownLogger(ctx).Info("account_rate_limited", "account_id", account.ID, "platform", account.Platform, "reset_at", effectiveReset, "reset_in", time.Until(effectiveReset).Truncate(time.Second))
+			return
+		}
+	case PlatformGemini, PlatformAntigravity:
+		// 尝试解析 Gemini 格式（用于其他平台）
+		if resetAt := ParseGeminiRateLimitResetTime(responseBody); resetAt != nil {
+			resetTime := time.Unix(*resetAt, 0)
+			if hasValidExplicit && explicitResetAt.After(resetTime) {
+				resetTime = explicitResetAt
+			}
+			effectiveReset, ok := s.setAccountRateLimitedNeverShrink(ctx, account, resetTime, "429")
+			if !ok {
+				return
+			}
+			cooldownLogger(ctx).Info("account_rate_limited", "account_id", account.ID, "platform", account.Platform, "reset_at", effectiveReset, "reset_in", time.Until(effectiveReset).Truncate(time.Second))
+			return
+		}
+	}
+
+	if handleConcurrencyCooldown(ctx, account, headers, responseBody) {
 		return
 	}
 
-	// 解析Unix时间戳
-	ts, err := strconv.ParseInt(resetTimestamp, 10, 64)
-	if err != nil {
-		slog.Warn("rate_limit_reset_parse_failed", "reset_timestamp", resetTimestamp, "error", err)
+	if hasValidExplicit {
+		effectiveReset, ok := s.setAccountRateLimitedNeverShrink(ctx, account, explicitResetAt, "429")
+		if !ok {
+			return
+		}
+		cooldownLogger(ctx).Info("account_rate_limited",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"source", explicitSource,
+			"reset_at", effectiveReset,
+			"reset_in", time.Until(effectiveReset).Truncate(time.Millisecond))
+		return
+	}
+
+	if unifiedResetParseFailed {
 		s.apply429FallbackRateLimit(ctx, account, "reset_parse_failed")
 		return
 	}
+	if hasExplicit429RetryOrResetHeader(headers) {
+		slog.Warn("rate_limit_explicit_reset_invalid", "account_id", account.ID, "platform", account.Platform)
+	}
 
-	resetAt := time.Unix(ts, 0)
-
-	// 标记限流状态
-	s.notifyAccountSchedulingBlocked(account, resetAt, "429")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
-		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
+	// Anthropic 平台：没有限流重置时间的 429 可能是非真实限流（如 Extra usage required），
+	// 不适合按 5h/7d 窗口长时间封禁；但完全不标记会导致账号永不冷却，
+	// 调度器让每个请求反复撞同一批持续 429 的账号（failover 预算被白白烧掉，
+	// 客户端稳定收到 429）。因此同样走可配置的秒级兜底回避，管理端可调大或关闭。
+	if account.Platform == PlatformAnthropic {
+		slog.Warn("rate_limit_429_no_reset_time",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"reason", "no rate limit reset time in headers, likely not a real rate limit")
+		s.apply429FallbackRateLimit(ctx, account, "anthropic_no_reset_time")
 		return
 	}
 
-	// 根据重置时间反推5h窗口
-	windowEnd := resetAt
-	windowStart := resetAt.Add(-5 * time.Hour)
-	if err := s.accountRepo.UpdateSessionWindow(ctx, account.ID, &windowStart, &windowEnd, "rejected"); err != nil {
-		slog.Warn("rate_limit_update_session_window_failed", "account_id", account.ID, "error", err)
-	}
-
-	slog.Info("account_rate_limited", "account_id", account.ID, "reset_at", resetAt)
+	// 其他平台：没有重置时间，使用可配置的秒级默认回避，避免误伤长时间不可调度。
+	s.apply429FallbackRateLimit(ctx, account, "no_reset_time")
 }
 
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *Account, reason string) {
 	cooldown, enabled := s.get429FallbackCooldown(ctx, account)
 	if !enabled {
-		slog.Info("rate_limit_429_fallback_ignored", "account_id", account.ID, "platform", account.Platform, "reason", reason)
+		cooldownLogger(ctx).Info("rate_limit_429_fallback_ignored", "account_id", account.ID, "platform", account.Platform, "reason", reason)
 		return
 	}
 
 	resetAt := time.Now().Add(cooldown)
-	slog.Warn("rate_limit_429_fallback_used", "account_id", account.ID, "platform", account.Platform, "reason", reason, "using_default", cooldown.String())
-	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
-		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
-	}
+	cooldownLogger(ctx).Warn("rate_limit_429_fallback_used", "account_id", account.ID, "platform", account.Platform, "reason", reason, "using_default", cooldown.String())
+	_, _ = s.setAccountRateLimitedNeverShrink(ctx, account, resetAt, "429_fallback")
 }
 
 func (s *RateLimitService) get429FallbackCooldown(ctx context.Context, account *Account) (time.Duration, bool) {
@@ -1574,6 +1605,9 @@ func (s *RateLimitService) persistAnthropicExhaustedWindowLimit(ctx context.Cont
 	if limit == nil {
 		return false
 	}
+	if explicitReset, _, ok := parseExplicit429ResetTime(headers, now); ok && explicitReset.After(limit.resetAt) {
+		limit.resetAt = explicitReset
+	}
 	if !shouldPersistAnthropicWindowLimit(account, limit, now) {
 		slog.Info("anthropic_window_rate_limit_kept",
 			"account_id", account.ID,
@@ -1583,20 +1617,19 @@ func (s *RateLimitService) persistAnthropicExhaustedWindowLimit(ctx context.Cont
 		return true
 	}
 
-	s.notifyAccountSchedulingBlocked(account, limit.resetAt, limit.reason)
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, limit.resetAt); err != nil {
+	effectiveReset, saved := s.setAccountRateLimitedNeverShrink(ctx, account, limit.resetAt, limit.reason)
+	if !saved {
 		slog.Warn("anthropic_window_rate_limit_set_failed",
 			"account_id", account.ID,
 			"window", limit.window,
-			"reset_at", limit.resetAt,
-			"error", err)
+			"reset_at", limit.resetAt)
 		return true
 	}
-	slog.Info("anthropic_window_rate_limited",
+	cooldownLogger(ctx).Info("anthropic_window_rate_limited",
 		"account_id", account.ID,
 		"window", limit.window,
-		"reset_at", limit.resetAt,
-		"reset_in", time.Until(limit.resetAt).Truncate(time.Second))
+		"reset_at", effectiveReset,
+		"reset_in", time.Until(effectiveReset).Truncate(time.Second))
 	return true
 }
 
@@ -2581,21 +2614,27 @@ func openAIImageRateLimitResetAt(headers http.Header, body []byte) time.Time {
 }
 
 func parseRetryAfterResetTime(headers http.Header, now time.Time) *time.Time {
-	if headers == nil {
+	if len(headers) == 0 {
 		return nil
 	}
-	raw := strings.TrimSpace(headers.Get("Retry-After"))
-	if raw == "" {
+	var best time.Time
+	var found bool
+	for _, raw := range headerValuesCaseInsensitive(headers, "Retry-After") {
+		if parsed, ok := parseRetryAfterHeaderValue(raw, now); ok && (!found || parsed.After(best)) {
+			best = parsed
+			found = true
+		}
+	}
+	for _, raw := range headerValuesCaseInsensitive(headers, "Retry-After-Ms") {
+		if parsed, ok := parseRetryAfterMsHeaderValue(raw, now); ok && (!found || parsed.After(best)) {
+			best = parsed
+			found = true
+		}
+	}
+	if !found {
 		return nil
 	}
-	if seconds, err := strconv.ParseFloat(raw, 64); err == nil {
-		resetAt := now.Add(time.Duration(seconds * float64(time.Second)))
-		return &resetAt
-	}
-	if parsed, err := http.ParseTime(raw); err == nil {
-		return &parsed
-	}
-	return nil
+	return &best
 }
 
 func parseOpenAIImageTryAgainCooldown(body []byte) time.Duration {

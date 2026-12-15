@@ -3170,7 +3170,7 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 		return
 	}
 	if account.IsGeminiThirdPartyAPIKey() {
-		s.handleGeminiThirdParty429(ctx, account, body)
+		s.handleGeminiThirdParty429(ctx, account, headers, body)
 		return
 	}
 
@@ -3179,8 +3179,10 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 	projectID := strings.TrimSpace(account.GetCredential("project_id"))
 	isCodeAssist := account.IsGeminiCodeAssist()
 
+	now := time.Now()
+	headerReset, _, hasHeaderReset := parseExplicit429ResetTime(headers, now)
 	resetAt := ParseGeminiRateLimitResetTime(body)
-	if resetAt == nil {
+	if resetAt == nil && !hasHeaderReset {
 		// 根据账号类型使用不同的默认重置时间
 		var ra time.Time
 		if isCodeAssist || oauthType == "google_one" {
@@ -3216,15 +3218,25 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 				logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d rate limited, fallback to 5min", account.ID)
 			}
 		}
-		_ = s.accountRepo.SetRateLimited(ctx, account.ID, ra)
+		_, _ = setRepoRateLimitedNeverShrink(ctx, s.accountRepo, account, ra)
 		return
 	}
 
-	// 使用解析到的重置时间
-	resetTime := time.Unix(*resetAt, 0)
-	_ = s.accountRepo.SetRateLimited(ctx, account.ID, resetTime)
-	logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d rate limited until %v (oauth_type=%s, tier=%s)",
-		account.ID, resetTime, oauthType, tierID)
+	// 使用解析到的重置时间（响应体与显式响应头同时存在时取较晚者，避免缩短明确等待指令）
+	var resetTime time.Time
+	if resetAt != nil {
+		resetTime = time.Unix(*resetAt, 0)
+	}
+	if hasHeaderReset && (resetTime.IsZero() || headerReset.After(resetTime)) {
+		resetTime = headerReset
+	}
+	effectiveReset, err := setRepoRateLimitedNeverShrink(ctx, s.accountRepo, account, resetTime)
+	if err != nil {
+		cooldownLogger(ctx).Warn("rate_limit_deadline_unconfirmed", "account_id", account.ID, "error", err)
+		return
+	}
+	resetTime = effectiveReset
+	cooldownLogger(ctx).Info("gemini_account_rate_limited", "account_id", account.ID, "reset_at", resetTime, "oauth_type", oauthType, "tier", tierID)
 }
 
 // isVertexSharedCapacity429 判断 Vertex 429 是否为按量付费共享容量不足：RESOURCE_EXHAUSTED、
@@ -3253,18 +3265,32 @@ func isVertexSharedCapacity429(body []byte) bool {
 
 // handleGeminiThirdParty429 处理第三方上游的 429：不套用 AI Studio 每日配额语义，
 // 只认响应里显式给出的重试时间，否则走全局 429 兜底冷却。
-func (s *GeminiMessagesCompatService) handleGeminiThirdParty429(ctx context.Context, account *Account, body []byte) {
-	if resetAt := parseGeminiRetryDelayResetTime(body); resetAt != nil {
-		resetTime := time.Unix(*resetAt, 0)
-		_ = s.accountRepo.SetRateLimited(ctx, account.ID, resetTime)
-		logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d (third-party API Key) rate limited until %v", account.ID, resetTime)
+func (s *GeminiMessagesCompatService) handleGeminiThirdParty429(ctx context.Context, account *Account, headers http.Header, body []byte) {
+	now := time.Now()
+	headerReset, _, hasHeaderReset := parseExplicit429ResetTime(headers, now)
+	bodyReset := parseGeminiRetryDelayResetTime(body)
+	if bodyReset != nil || hasHeaderReset {
+		var resetTime time.Time
+		if bodyReset != nil {
+			resetTime = time.Unix(*bodyReset, 0)
+		}
+		if hasHeaderReset && (resetTime.IsZero() || headerReset.After(resetTime)) {
+			resetTime = headerReset
+		}
+		effectiveReset, err := setRepoRateLimitedNeverShrink(ctx, s.accountRepo, account, resetTime)
+		if err != nil {
+			cooldownLogger(ctx).Warn("rate_limit_deadline_unconfirmed", "account_id", account.ID, "error", err)
+			return
+		}
+		resetTime = effectiveReset
+		cooldownLogger(ctx).Info("gemini_account_rate_limited", "account_id", account.ID, "reset_at", resetTime)
 		return
 	}
 	if s.rateLimitService != nil {
 		s.rateLimitService.apply429FallbackRateLimit(ctx, account, "gemini_third_party_no_reset_time")
 		return
 	}
-	_ = s.accountRepo.SetRateLimited(ctx, account.ID, time.Now().Add(defaultRateLimit429CooldownSeconds*time.Second))
+	_, _ = setRepoRateLimitedNeverShrink(ctx, s.accountRepo, account, now.Add(defaultRateLimit429CooldownSeconds*time.Second))
 }
 
 // ParseGeminiRateLimitResetTime 解析 Gemini 格式的 429 响应，返回重置时间的 Unix 时间戳

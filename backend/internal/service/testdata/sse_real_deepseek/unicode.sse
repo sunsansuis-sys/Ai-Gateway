@@ -1,0 +1,36 @@
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"{\""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"text"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"\":"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":" \""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"这是一个"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"合成"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"示例"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"。"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"\\"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"n"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"他说"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"：“"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"你好"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"”。"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":"\"}"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"sample-unicode","object":"chat.completion.chunk","created":0,"model":"deepseek-flash","system_fingerprint":"redacted","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":27,"completion_tokens":15,"total_tokens":42,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":27}}
+
+data: [DONE]
+

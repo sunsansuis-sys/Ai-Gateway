@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/gatewaytiming"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
@@ -158,6 +160,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 	defer inflightRelease()
 
+	c.Request = c.Request.WithContext(h.gatewayService.PrepareChatPrefixAffinity(c, body, apiKey.ID, apiKey.GroupID, requestPlatform, forwardModel))
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 
@@ -173,25 +176,38 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	ccPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	c.Request = c.Request.WithContext(ccPricingCtx)
 
+	var attemptTiming *chatAttemptTiming
+	defer func() {
+		if attemptTiming != nil {
+			attemptTiming.finish()
+		}
+	}()
+	attemptNumber := 0
 	for {
+		if attemptTiming != nil {
+			attemptTiming.finish()
+		}
 		if failoverClientGone(c) {
 			return
 		}
+		attemptNumber++
+		timingCtx, timings := gatewaytiming.NewContext(context.WithValue(c.Request.Context(), ctxkey.GatewayAttempt, attemptNumber))
+		c.Request = c.Request.WithContext(timingCtx)
+		attemptTiming = &chatAttemptTiming{collector: timings, log: reqLog, number: attemptNumber, outcome: "selection_failed", ctx: timingCtx}
 		reqLog.Debug("openai_chat_completions.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
-			apiKey.GroupID,
-			"",
-			sessionHash,
-			forwardModel,
-			failedAccountIDs,
-			service.OpenAIUpstreamTransportAny,
-			service.OpenAIEndpointCapabilityChatCompletions,
-			false,
-			false,
-			true,
-			requestPlatform,
-		)
+		selectAccount := func(ctx context.Context) (*service.AccountSelectionResult, service.OpenAIAccountScheduleDecision, error) {
+			return h.gatewayService.SelectAccountWithSchedulerForCapability(
+				ctx, apiKey.GroupID, "", sessionHash, forwardModel, failedAccountIDs,
+				service.OpenAIUpstreamTransportAny, service.OpenAIEndpointCapabilityChatCompletions,
+				false, false, true, requestPlatform,
+			)
+		}
+		selection, scheduleDecision, err := selectAccount(timingCtx)
+		if errors.Is(err, service.ErrNoAvailableAccounts) && !streamStarted && len(failedAccountIDs) > 0 &&
+			lastFailoverErr != nil && lastFailoverErr.StatusCode == http.StatusServiceUnavailable && timingCtx.Err() == nil {
+			// Retry selection only, keeping the failed IDs and the original switch budget.
+			selection, scheduleDecision, err = selectAccount(service.WithOpenAITransientProbe(timingCtx))
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai_chat_completions.account_select_aborted_client_disconnected", zap.Error(err))
@@ -227,6 +243,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			return
 		}
 		account := selection.Account
+		attemptTiming.accountID = account.ID
+		attemptTiming.outcome = "slot_failed"
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_chat_completions.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		_ = scheduleDecision
@@ -234,6 +252,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
+			attemptTiming.outcome = "profit_vetoed"
 			// 利润终检否决：排除该账号重新选号；否决次数达上限则按无可用账号终止。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 				h.handleOpenAIProfitVetoExhausted(c, streamStarted, reqLog, profitVetoCount)
@@ -252,6 +271,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if channelMapping.Mapped {
 			forwardBody = h.gatewayService.ReplaceModelInBody(body, channelMapping.MappedModel)
 		}
+		attemptTiming.outcome = "forward_incomplete"
 		writerSizeBeforeForward := c.Writer.Size()
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer func() {
@@ -261,6 +281,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsChatCompletions(c.Request.Context(), c, account, forwardBody, promptCacheKey, "")
 		}()
+		attemptTiming.complete(result, err)
 		var cyberBlockBodyChat []byte
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyChat = body
@@ -416,6 +437,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), true, nil)
 		}
 
+		if err == nil && result != nil && !result.ClientDisconnect {
+			h.gatewayService.RecordChatPrefixSuccess(c.Request.Context(), account)
+		}
 		submitChatUsage(result)
 		reqLog.Debug("openai_chat_completions.request_completed",
 			zap.Int64("account_id", account.ID),

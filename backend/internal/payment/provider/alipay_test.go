@@ -547,7 +547,7 @@ func TestAlipayQueryRefundMapsStatus(t *testing.T) {
 
 	const outRequestNo = "sub2_7-refund-1760500000000000000"
 	ok := alipay.Error{Code: alipay.CodeSuccess, Msg: "Success"}
-	settled := time.Now().Add(-alipayRefundQueryNotFoundGrace - time.Minute)
+	settled := time.Now().Add(-11 * time.Minute)
 	for _, tc := range []struct {
 		name        string
 		rsp         *alipay.TradeFastPayRefundQueryRsp
@@ -556,8 +556,8 @@ func TestAlipayQueryRefundMapsStatus(t *testing.T) {
 	}{
 		{name: "success", rsp: &alipay.TradeFastPayRefundQueryRsp{Error: ok, OutRequestNo: outRequestNo, RefundAmount: "12.50", RefundStatus: alipayRefundStatusSucc}, requestedAt: settled, wantStatus: payment.ProviderStatusSuccess},
 		{name: "record without final status", rsp: &alipay.TradeFastPayRefundQueryRsp{Error: ok, OutRequestNo: outRequestNo, RefundAmount: "12.50"}, requestedAt: settled, wantStatus: payment.ProviderStatusPending},
-		{name: "no refund record after grace", rsp: &alipay.TradeFastPayRefundQueryRsp{Error: ok}, requestedAt: settled, wantStatus: payment.ProviderStatusFailed},
-		{name: "no refund record within grace", rsp: &alipay.TradeFastPayRefundQueryRsp{Error: ok}, requestedAt: time.Now().Add(-time.Minute), wantStatus: payment.ProviderStatusPending},
+		{name: "old absence remains non terminal", rsp: &alipay.TradeFastPayRefundQueryRsp{Error: ok}, requestedAt: settled},
+		{name: "recent absence remains non terminal", rsp: &alipay.TradeFastPayRefundQueryRsp{Error: ok}, requestedAt: time.Now().Add(-time.Minute), wantStatus: payment.ProviderStatusPending},
 		{name: "no refund record with unknown request time", rsp: &alipay.TradeFastPayRefundQueryRsp{Error: ok}, wantStatus: payment.ProviderStatusPending},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -569,6 +569,12 @@ func TestAlipayQueryRefundMapsStatus(t *testing.T) {
 			}
 			provider := &Alipay{client: &alipay.Client{}}
 			resp, err := provider.QueryRefund(context.Background(), payment.RefundQueryRequest{OrderID: "sub2_7", RefundID: outRequestNo, RequestedAt: tc.requestedAt})
+			if tc.rsp.OutRequestNo == "" && tc.rsp.RefundAmount == "" {
+				if !errors.Is(err, payment.ErrRefundNotFound) {
+					t.Fatalf("absence must stay non-terminal, got %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("QueryRefund() error = %v", err)
 			}

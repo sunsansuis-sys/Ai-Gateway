@@ -62,6 +62,15 @@ export interface RefundResult {
 }
 
 export const adminPaymentAPI = {
+  getExternalRefunds(params: { page: number; page_size: number; status: string; order_id?: number }) {
+    return apiClient.get<BasePaginationResponse<ExternalRefundEvent>>('/admin/payment/external-refunds', { params })
+  },
+  getExternalRefund(id: number) {
+    return apiClient.get<ExternalRefundDetail>(`/admin/payment/external-refunds/${id}`)
+  },
+  reviewExternalRefund(id: number, action: 'note' | 'recheck', note: string) {
+    return apiClient.post<ExternalRefundEvent>(`/admin/payment/external-refunds/${id}/review`, { action, note })
+  },
   // ==================== Config ====================
 
   /** Get payment configuration (admin view) */
@@ -190,6 +199,18 @@ export const adminPaymentAPI = {
   deleteProvider(id: number) {
     return apiClient.delete(`/admin/payment/providers/${id}`)
   }
+}
+
+export interface ExternalRefundEvent {
+  id: number; provider_key: string; instance_id: string; refund_no: string; order_id: number
+  trade_no: string; amount: number; status: string; reason: string; created_at: string
+}
+export interface ExternalRefundDetail {
+  event: ExternalRefundEvent
+  order: PaymentOrder
+  audit_logs: Array<{ id: number; action: string; detail: string; operator: string; created_at: string }>
+  attempts: Array<{ id: number; refund_no: string; status: string; amount: number; gateway_amount: string }>
+  rebates: Array<{ id: number; user_id: number; amount: number; clawed_amount: number }>
 }
 
 export default adminPaymentAPI

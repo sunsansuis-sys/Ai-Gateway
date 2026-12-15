@@ -552,3 +552,7 @@ func TestFinalizeOAuthEmailAccount_SnapshotsPlatformQuotaDefaults(t *testing.T) 
 	require.NotNil(t, anthropicRecord.DailyLimitUSD)
 	require.InDelta(t, 5.5, *anthropicRecord.DailyLimitUSD, 0.0001)
 }
+
+func (r *redeemCodeRepoStub) MarkAdminAdjustmentApplied(context.Context, int64, float64) error {
+	return errors.New("not implemented")
+}

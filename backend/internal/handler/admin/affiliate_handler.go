@@ -327,3 +327,18 @@ func parseAffiliateRecordEndTime(raw string, userTZ string) *time.Time {
 	}
 	return nil
 }
+
+// RevokeCreditSource only accepts non-payment credits; payment refunds retain their existing API.
+func (h *AffiliateHandler) RevokeCreditSource(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("source_id"), 10, 64)
+	kind := c.Param("source_type")
+	if err != nil || id <= 0 || (kind != "redeem_code" && kind != "admin_adjustment") {
+		response.BadRequest(c, "Invalid credit source")
+		return
+	}
+	if err = h.affiliateService.RevokeCreditSource(c.Request.Context(), service.AffiliateSource{Type: kind, ID: id}); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"revoked": true})
+}

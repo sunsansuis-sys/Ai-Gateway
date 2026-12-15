@@ -172,6 +172,8 @@ type QueryOrderResponse struct {
 
 // PaymentNotification is the parsed result of a webhook/notify callback.
 type PaymentNotification struct {
+	ExternalRefund *ExternalRefundNotification
+
 	TradeNo  string
 	OrderID  string
 	Amount   float64
@@ -186,21 +188,34 @@ type RefundRequest struct {
 	OrderID string
 	Amount  string // Refund amount formatted to 2 decimal places
 	Reason  string
+	// RefundNo is the platform-side stable idempotent refund identifier for one
+	// refund attempt (e.g. "sub2-rfa-<attempt_id>"). Providers that support a
+	// caller-supplied refund number / idempotency key MUST use it verbatim so a
+	// retried or recovered attempt dedupes at the channel. Empty = legacy behavior
+	// (deterministic per order+amount).
+	RefundNo string
 }
 
 // RefundQueryRequest contains identifiers needed to query a previously
-// requested refund.
+// requested refund. RefundNo is the platform-side stable per-attempt refund
+// number; query-capable providers should prefer it (plus RefundID when the
+// channel returned one) over recomputing legacy identifiers.
+
 type RefundQueryRequest struct {
 	TradeNo  string
 	OrderID  string
 	RefundID string
 	Amount   string
+	// RefundNo 是平台侧按尝试稳定的退款单号（sub2-rfa-<id>）。
+	RefundNo string
 	// RequestedAt 为退款进入 pending 的时间；零值表示未知。
 	RequestedAt time.Time
 }
 
 // RefundResponse is returned after a refund request.
 type RefundResponse struct {
+	// RefundNo is populated by query adapters only after checking attempt identity.
+	RefundNo string
 	RefundID string
 	Status   string // "success", "pending", "failed"
 }
@@ -260,4 +275,13 @@ type CancelableProvider interface {
 // derived from provider configuration for snapshot consistency checks.
 type MerchantIdentityProvider interface {
 	MerchantIdentityMetadata() map[string]string
+}
+
+// ExternalRefundNotification is populated only after provider signature verification.
+type ExternalRefundNotification struct {
+	ReviewReason string
+	InstanceID   string
+	RefundNo     string
+	Currency     string
+	Status       string
 }

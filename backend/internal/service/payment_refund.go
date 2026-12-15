@@ -212,6 +212,9 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	}
 	// REFUND_PENDING 只能通过 QueryAndFinalizeRefund 收敛：重新发起会重复扣减并向网关重复退款。
 	ok := []string{OrderStatusCompleted, OrderStatusRefundRequested, OrderStatusRefundFailed}
+	if s.refundAttempts != nil {
+		ok = append(ok, OrderStatusPartiallyRefunded)
+	}
 	if !psSliceContains(ok, o.Status) {
 		return nil, nil, infraerrors.BadRequest("INVALID_STATUS", "order status does not allow refund")
 	}
@@ -232,13 +235,16 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 		return nil, nil, infraerrors.BadRequest("INVALID_AMOUNT", "invalid refund amount")
 	}
 	if amt <= 0 {
-		amt = o.Amount
+		amt = o.Amount - priorSuccessfulRefund(o)
 	}
 	orderCurrency := PaymentOrderCurrency(o)
-	if amt-o.Amount > paymentAmountToleranceForCurrency(orderCurrency) {
+	if amt <= 0 || amt > o.Amount-priorSuccessfulRefund(o)+1e-8 {
 		return nil, nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDED", "refund amount exceeds recharge")
 	}
-	ga := calculateGatewayRefundAmount(o.Amount, o.PayAmount, amt, orderCurrency)
+	ga := calculateGatewayRefundAmount(o.Amount, o.PayAmount, priorSuccessfulRefund(o)+amt, orderCurrency) - calculateGatewayRefundAmount(o.Amount, o.PayAmount, priorSuccessfulRefund(o), orderCurrency)
+	if ga <= 0 {
+		return nil, nil, infraerrors.BadRequest("INVALID_AMOUNT", "refund is below channel currency precision")
+	}
 	rr := strings.TrimSpace(reason)
 	if rr == "" && o.RefundRequestReason != nil {
 		rr = *o.RefundRequestReason
@@ -259,7 +265,7 @@ func (s *PaymentService) prepDeduct(ctx context.Context, o *dbent.PaymentOrder, 
 	if o.OrderType == payment.OrderTypeSubscription {
 		p.DeductionType = payment.DeductionTypeSubscription
 		if o.SubscriptionGroupID != nil && o.SubscriptionDays != nil {
-			p.SubDaysToDeduct = *o.SubscriptionDays
+			p.SubDaysToDeduct = int(math.Floor(float64(*o.SubscriptionDays)*(priorSuccessfulRefund(o)+p.RefundAmount)/o.Amount+1e-8)) - int(math.Floor(float64(*o.SubscriptionDays)*priorSuccessfulRefund(o)/o.Amount+1e-8))
 			sub, err := s.subscriptionSvc.GetActiveSubscription(ctx, o.UserID, *o.SubscriptionGroupID)
 			if err == nil && sub != nil {
 				p.SubscriptionID = sub.ID
@@ -305,6 +311,9 @@ func (s *PaymentService) invalidateRefundBalanceCache(ctx context.Context, userI
 }
 
 func (s *PaymentService) ExecuteRefund(ctx context.Context, p *RefundPlan) (*RefundResult, error) {
+	if s.refundAttempts != nil {
+		return s.executeRefundAttempt(ctx, p) // crash-recoverable attempt flow
+	}
 	c, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(p.OrderID), paymentorder.StatusIn(OrderStatusCompleted, OrderStatusRefundRequested, OrderStatusRefundFailed)).SetStatus(OrderStatusRefunding).Save(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("lock: %w", err)
@@ -359,7 +368,13 @@ func (s *PaymentService) ExecuteRefund(ctx context.Context, p *RefundPlan) (*Ref
 
 func (s *PaymentService) gwRefund(ctx context.Context, p *RefundPlan) (*payment.RefundResponse, error) {
 	if p.Order.PaymentTradeNo == "" {
-		s.writeAuditLog(ctx, p.Order.ID, "REFUND_NO_TRADE_NO", "admin", map[string]any{"detail": "skipped"})
+		if p.Attempt != nil && s.refundAttempts != nil {
+			if err := s.refundAttempts.WriteAttemptAudit(ctx, p.Attempt.ID, p.Order.ID, "REFUND_NO_TRADE_NO", `{"detail":"skipped"}`, "admin"); err != nil {
+				return nil, err
+			}
+		} else {
+			s.writeAuditLog(ctx, p.Order.ID, "REFUND_NO_TRADE_NO", "admin", map[string]any{"detail": "skipped"})
+		}
 		return &payment.RefundResponse{Status: payment.ProviderStatusSuccess}, nil
 	}
 
@@ -375,12 +390,17 @@ func (s *PaymentService) gwRefund(ctx context.Context, p *RefundPlan) (*payment.
 		})
 		return nil, err
 	}
+	refundNo := ""
+	if p.Attempt != nil {
+		refundNo = p.Attempt.RefundRequestNo // stable per-attempt channel idempotency identifier
+	}
 	finishProviderCall := servertiming.ObserveDependency(ctx, "payment")
 	resp, err := prov.Refund(ctx, payment.RefundRequest{
-		TradeNo: p.Order.PaymentTradeNo,
-		OrderID: p.Order.OutTradeNo,
-		Amount:  formatGatewayRefundAmount(p.GatewayAmount, p.Order),
-		Reason:  p.Reason,
+		TradeNo:  p.Order.PaymentTradeNo,
+		OrderID:  p.Order.OutTradeNo,
+		Amount:   formatGatewayRefundAmount(p.GatewayAmount, p.Order),
+		Reason:   p.Reason,
+		RefundNo: refundNo,
 	})
 	finishProviderCall()
 	if err != nil {
@@ -399,6 +419,9 @@ func formatGatewayRefundAmount(amount float64, order *dbent.PaymentOrder) string
 	return payment.FormatAmountForCurrency(amount, PaymentOrderCurrency(order))
 }
 
+// Only a normalized, explicit provider failure permits releasing held funds.
+var errRefundProviderFailed = errors.New("payment refund explicitly failed")
+
 func validateRefundProviderResponse(resp *payment.RefundResponse) error {
 	if resp == nil {
 		return fmt.Errorf("payment refund response missing")
@@ -408,7 +431,7 @@ func validateRefundProviderResponse(resp *payment.RefundResponse) error {
 	case payment.ProviderStatusSuccess, payment.ProviderStatusRefunded, payment.ProviderStatusPending:
 		return nil
 	case payment.ProviderStatusFailed:
-		return fmt.Errorf("payment refund failed: status %s", status)
+		return fmt.Errorf("%w: status %s", errRefundProviderFailed, status)
 	default:
 		return fmt.Errorf("payment refund returned unknown status: %s", status)
 	}
@@ -432,6 +455,20 @@ func (s *PaymentService) QueryAndFinalizeRefund(ctx context.Context, oid int64) 
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
 		return nil, infraerrors.NotFound("NOT_FOUND", "order not found")
+	}
+	// 恢复入口：开放尝试的订单允许 REFUND_PENDING 或悬挂 REFUNDING 进入收敛；
+	// 无尝试的旧订单沿用下方 legacy 路径（只收 REFUND_PENDING）。
+	if s.refundAttempts != nil {
+		open, oErr := s.refundAttempts.GetOpenAttempt(ctx, oid)
+		if oErr != nil {
+			return nil, oErr
+		}
+		if open != nil {
+			if o.Status != OrderStatusRefundPending && o.Status != OrderStatusRefunding {
+				return nil, infraerrors.BadRequest("INVALID_STATUS", "open refund attempt with unexpected order status")
+			}
+			return s.recoverRefundAttempt(ctx, o, open)
+		}
 	}
 	if o.Status != OrderStatusRefundPending {
 		return nil, infraerrors.BadRequest("INVALID_STATUS", "only refund pending orders can be finalized")
@@ -763,17 +800,27 @@ func (s *PaymentService) handleGwFail(ctx context.Context, p *RefundPlan, gErr e
 }
 
 func (s *PaymentService) markRefundOk(ctx context.Context, p *RefundPlan) (*RefundResult, error) {
-	fs := OrderStatusRefunded
-	if p.RefundAmount < p.Order.Amount {
-		fs = OrderStatusPartiallyRefunded
-	}
-	now := time.Now()
-	_, err := s.entClient.PaymentOrder.UpdateOneID(p.OrderID).SetStatus(fs).SetRefundAmount(p.RefundAmount).SetRefundReason(p.Reason).SetRefundAt(now).SetForceRefund(p.Force).Save(ctx)
+	// 统一进入单事务收敛：状态、审计与返利回收原子提交（与异步收敛路径同一语义）。
+	tx, err := s.entClient.Tx(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("mark refund: %w", err)
+		return nil, fmt.Errorf("begin refund success: %w", err)
 	}
-	s.writeAuditLog(ctx, p.OrderID, "REFUND_SUCCESS", "admin", map[string]any{"refundAmount": p.RefundAmount, "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "force": p.Force})
-	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct}, nil
+	commitOK := false
+	defer func() {
+		if !commitOK {
+			_ = tx.Rollback()
+		}
+	}()
+	txCtx := dbent.NewTxContext(ctx, tx)
+	result, err := s.markRefundOkTx(txCtx, tx.Client(), p)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit refund success: %w", err)
+	}
+	commitOK = true
+	return result, nil
 }
 
 func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Client, p *RefundPlan) (*RefundResult, error) {
@@ -797,6 +844,13 @@ func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Clien
 		SetOperator("admin").
 		Save(ctx); err != nil {
 		return nil, fmt.Errorf("write refund audit: %w", err)
+	}
+	// 风控闭环：退款成功后在同一事务内按比例回收该订单产生的邀请返利。
+	// 回收失败会使整个收敛回滚，退款可安全重试；无返利归属的订单回收为 no-op。
+	if s.affiliateService != nil && p.Order.OrderType == payment.OrderTypeBalance && p.RefundAmount > 0 {
+		if _, err := s.affiliateService.ClawbackRebateForRefund(ctx, p.OrderID, p.RefundAmount, p.Order.Amount); err != nil {
+			return nil, fmt.Errorf("clawback affiliate rebate: %w", err)
+		}
 	}
 	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct}, nil
 }

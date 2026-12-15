@@ -423,6 +423,17 @@ func (h *UserHandler) UpdateBalance(c *gin.Context) {
 		Body:   req,
 	}
 	executeAdminIdempotentJSONWithResponse(c, "admin.users.balance.update", idempotencyPayload, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+		subject, _ := middleware.GetAuthSubjectFromContext(c)
+		actorScope := "admin:" + strconv.FormatInt(subject.UserID, 10)
+		if principal := adminaccess.FromContext(ctx); principal != nil {
+			actorScope = "admin-key:" + principal.KeyID
+			subject.UserID = principal.CreatorID
+		}
+		operationKey := c.GetHeader("Idempotency-Key")
+		if operationKey != "" {
+			operationKey = actorScope + ":" + operationKey
+		}
+		ctx = service.ContextWithAdminBalanceOperation(ctx, operationKey, subject.UserID)
 		user, execErr := h.adminService.UpdateUserBalance(ctx, userID, req.Balance, req.Operation, req.Notes)
 		if execErr != nil {
 			return nil, execErr

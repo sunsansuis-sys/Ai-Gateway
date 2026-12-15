@@ -112,6 +112,7 @@ export interface PaymentOrder {
   paid_at?: string
   completed_at?: string
   refund_amount: number
+  refund_at?: string
   refund_reason?: string
   refund_requested_at?: string
   refund_requested_by?: number

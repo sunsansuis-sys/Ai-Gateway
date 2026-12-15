@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -148,9 +150,9 @@ func TestAffiliateRepository_AccrueQuota_ReusesOuterTransaction(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, bound, "invitee must bind to inviter")
 
-	applied, err := repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 3.5, 0, nil)
+	applied, err := repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 3.5, 0, nil, 0)
 	require.NoError(t, err)
-	require.True(t, applied, "AccrueQuota must report applied=true")
+	require.Equal(t, 3.5, applied)
 
 	// Visible inside the outer tx.
 	innerQuota := querySingleFloat(t, txCtx, client,
@@ -777,9 +779,9 @@ func TestAffiliateRepository_ListAffiliateRebateRecords_IncludesNonOrderAccruals
 	invitee := mustCreateAffiliateWithdrawUser(t, client, "invitee")
 	mustSeedAffiliateQuota(t, txCtx, client, inviter.ID, 0, 0, 0)
 
-	applied, err := repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 2, 0, nil)
+	applied, err := repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 2, 0, nil, 0)
 	require.NoError(t, err)
-	require.True(t, applied)
+	require.Equal(t, 2.0, applied)
 
 	records, total, err := repo.ListAffiliateRebateRecords(txCtx, service.AffiliateRecordFilter{
 		Search:   invitee.Email,
@@ -799,4 +801,332 @@ func TestAffiliateRepository_ListAffiliateRebateRecords_IncludesNonOrderAccruals
 	require.NotNil(t, record.InviteeID)
 	require.Equal(t, invitee.ID, *record.InviteeID)
 	require.InDelta(t, 2.0, record.RebateAmount, 1e-9)
+}
+
+// --- rebate clawback (refund risk-control closed loop) ---
+
+func mustCreateClawbackOrder(t *testing.T, ctx context.Context, client *dbent.Client, userID int64, amount float64) int64 {
+	t.Helper()
+	order, err := client.PaymentOrder.Create().
+		SetUserID(userID).
+		SetUserEmail(fmt.Sprintf("buyer-%d@example.com", time.Now().UnixNano())).
+		SetUserName("buyer").
+		SetAmount(amount).
+		SetPayAmount(amount).
+		SetFeeRate(0).
+		SetRechargeCode(fmt.Sprintf("CLAWBACK-%d", time.Now().UnixNano())).
+		SetOutTradeNo(fmt.Sprintf("sub2_clawback_%d", time.Now().UnixNano())).
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("trade-clawback").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(service.OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+	return order.ID
+}
+
+func seedClawbackAccrue(t *testing.T, ctx context.Context, client *dbent.Client, inviter, invitee, orderID int64, amount float64, frozenInterval string) {
+	t.Helper()
+	if frozenInterval == "" {
+		_, err := client.ExecContext(ctx, `
+INSERT INTO user_affiliate_ledger (user_id, action, amount, source_user_id, source_order_id, created_at, updated_at)
+VALUES ($1, 'accrue', $2, $3, $4, NOW(), NOW())`, inviter, amount, invitee, orderID)
+		require.NoError(t, err)
+		return
+	}
+	_, err := client.ExecContext(ctx, fmt.Sprintf(`
+INSERT INTO user_affiliate_ledger (user_id, action, amount, source_user_id, source_order_id, frozen_until, created_at, updated_at)
+VALUES ($1, 'accrue', $2, $3, $4, NOW() + INTERVAL '%s', NOW(), NOW())`, frozenInterval), inviter, amount, invitee, orderID)
+	require.NoError(t, err)
+}
+
+func TestAffiliateRepository_ClawbackRebateForRefund_FullThenReplay(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	txCtx := dbent.NewTxContext(ctx, tx)
+	client := tx.Client()
+	repo := NewAffiliateRepository(client, integrationDB)
+
+	inviter := mustCreateAffiliateWithdrawUser(t, client, "claw-full")
+	invitee := mustCreateAffiliateWithdrawUser(t, client, "claw-buyer")
+	orderID := mustCreateClawbackOrder(t, txCtx, client, invitee.ID, 100)
+	mustSeedAffiliateQuota(t, txCtx, client, inviter.ID, 10, 20, 30)
+	seedClawbackAccrue(t, txCtx, client, inviter.ID, invitee.ID, orderID, 20, "24 hours")
+	seedClawbackAccrue(t, txCtx, client, inviter.ID, invitee.ID, orderID, 10, "")
+
+	total, inviters, err := repo.ClawbackRebateForRefund(txCtx, orderID, 100, 100)
+	require.NoError(t, err)
+	require.InDelta(t, 30, total, 1e-9)
+	require.Equal(t, []int64{inviter.ID}, inviters)
+	require.InDelta(t, 0, querySingleFloat(t, txCtx, client, "SELECT aff_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	require.InDelta(t, 0, querySingleFloat(t, txCtx, client, "SELECT aff_frozen_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	require.InDelta(t, 30, querySingleFloat(t, txCtx, client,
+		"SELECT COALESCE(SUM(clawed_amount),0) FROM user_affiliate_ledger WHERE action='accrue' AND source_order_id=$1", orderID), 1e-9)
+
+	total, _, err = repo.ClawbackRebateForRefund(txCtx, orderID, 100, 100)
+	require.NoError(t, err)
+	require.InDelta(t, 0, total, 1e-9) // replay is a no-op
+	require.Equal(t, 1, querySingleInt(t, txCtx, client, "SELECT COUNT(*) FROM user_affiliate_ledger WHERE action='rebate_clawback' AND source_order_id=$1", orderID))
+}
+
+func TestAffiliateRepository_ClawbackRebateForRefund_PartialHalf(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	txCtx := dbent.NewTxContext(ctx, tx)
+	client := tx.Client()
+	repo := NewAffiliateRepository(client, integrationDB)
+
+	inviter := mustCreateAffiliateWithdrawUser(t, client, "claw-half")
+	invitee := mustCreateAffiliateWithdrawUser(t, client, "claw-half-buyer")
+	orderID := mustCreateClawbackOrder(t, txCtx, client, invitee.ID, 100)
+	mustSeedAffiliateQuota(t, txCtx, client, inviter.ID, 10, 20, 30)
+	seedClawbackAccrue(t, txCtx, client, inviter.ID, invitee.ID, orderID, 20, "24 hours")
+	seedClawbackAccrue(t, txCtx, client, inviter.ID, invitee.ID, orderID, 10, "")
+
+	total, _, err := repo.ClawbackRebateForRefund(txCtx, orderID, 50, 100)
+	require.NoError(t, err)
+	require.InDelta(t, 15, total, 1e-9)
+	require.InDelta(t, 5, querySingleFloat(t, txCtx, client, "SELECT aff_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	require.InDelta(t, 10, querySingleFloat(t, txCtx, client, "SELECT aff_frozen_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+}
+
+func TestAffiliateRepository_ClawbackRebateForRefund_DebtBlocksTransferUntilRepaid(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	txCtx := dbent.NewTxContext(ctx, tx)
+	client := tx.Client()
+	repo := NewAffiliateRepository(client, integrationDB)
+
+	inviter := mustCreateAffiliateWithdrawUser(t, client, "claw-debt")
+	invitee := mustCreateAffiliateWithdrawUser(t, client, "claw-debt-buyer")
+	orderID := mustCreateClawbackOrder(t, txCtx, client, invitee.ID, 100)
+	// 模拟返利已转移走：列为 0，但流水仍有 20 可回收。
+	mustSeedAffiliateQuota(t, txCtx, client, inviter.ID, 0, 0, 20)
+	seedClawbackAccrue(t, txCtx, client, inviter.ID, invitee.ID, orderID, 20, "")
+
+	total, _, err := repo.ClawbackRebateForRefund(txCtx, orderID, 100, 100)
+	require.NoError(t, err)
+	require.InDelta(t, 20, total, 1e-9)
+	require.InDelta(t, -20, querySingleFloat(t, txCtx, client, "SELECT aff_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	_, _, err = repo.TransferQuotaToBalance(txCtx, inviter.ID)
+	require.ErrorIs(t, err, service.ErrAffiliateQuotaEmpty)
+
+	// 新返利先抵债：+5 仍负，+20 转正才可转移，且只转净额。
+	applied, err := repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 5, 0, nil, 0)
+	require.NoError(t, err)
+	require.Equal(t, 5.0, applied)
+	_, _, err = repo.TransferQuotaToBalance(txCtx, inviter.ID)
+	require.ErrorIs(t, err, service.ErrAffiliateQuotaEmpty)
+	applied, err = repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 20, 0, nil, 0)
+	require.NoError(t, err)
+	require.Equal(t, 20.0, applied)
+	transferred, _, err := repo.TransferQuotaToBalance(txCtx, inviter.ID)
+	require.NoError(t, err)
+	require.InDelta(t, 5, transferred, 1e-9)
+}
+
+func TestAffiliateRepository_ClawbackRebateForRefund_ThawUsesNetAfterClawback(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	txCtx := dbent.NewTxContext(ctx, tx)
+	client := tx.Client()
+	repo := NewAffiliateRepository(client, integrationDB)
+
+	inviter := mustCreateAffiliateWithdrawUser(t, client, "claw-thaw")
+	invitee := mustCreateAffiliateWithdrawUser(t, client, "claw-thaw-buyer")
+	orderID := mustCreateClawbackOrder(t, txCtx, client, invitee.ID, 50)
+	mustSeedAffiliateQuota(t, txCtx, client, inviter.ID, 0, 20, 20)
+	seedClawbackAccrue(t, txCtx, client, inviter.ID, invitee.ID, orderID, 20, "24 hours")
+
+	_, _, err := repo.ClawbackRebateForRefund(txCtx, orderID, 50, 50)
+	require.NoError(t, err)
+	_, err = client.ExecContext(txCtx, "UPDATE user_affiliate_ledger SET frozen_until = NOW() - INTERVAL '1 minute' WHERE source_order_id = $1 AND action='accrue'", orderID)
+	require.NoError(t, err)
+	thawed, err := repo.ThawFrozenQuota(txCtx, inviter.ID)
+	require.NoError(t, err)
+	require.InDelta(t, 0, thawed, 1e-9) // amount - clawed = 0，不再双重支付
+	require.InDelta(t, 0, querySingleFloat(t, txCtx, client, "SELECT aff_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	require.InDelta(t, 0, querySingleFloat(t, txCtx, client, "SELECT aff_frozen_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+}
+
+func TestAffiliateRepository_AccrueQuota_CapRecheckedInsideTx(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	txCtx := dbent.NewTxContext(ctx, tx)
+	client := tx.Client()
+	repo := NewAffiliateRepository(client, integrationDB)
+
+	inviter := mustCreateAffiliateWithdrawUser(t, client, "cap-inviter")
+	invitee := mustCreateAffiliateWithdrawUser(t, client, "cap-invitee")
+	mustSeedAffiliateQuota(t, txCtx, client, inviter.ID, 0, 0, 0)
+
+	applied, err := repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 80, 0, nil, 100)
+	require.NoError(t, err)
+	require.Equal(t, 80.0, applied)
+	applied, err = repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 80, 0, nil, 100)
+	require.NoError(t, err)
+	require.Equal(t, 20.0, applied) // 第二笔被事务内截断为剩余额度
+	require.InDelta(t, 100, querySingleFloat(t, txCtx, client, "SELECT aff_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	require.InDelta(t, 100, querySingleFloat(t, txCtx, client,
+		"SELECT COALESCE(SUM(amount),0) FROM user_affiliate_ledger WHERE action='accrue' AND user_id=$1 AND source_user_id=$2", inviter.ID, invitee.ID), 1e-9)
+	applied, err = repo.AccrueQuota(txCtx, inviter.ID, invitee.ID, 5, 0, nil, 100)
+	require.NoError(t, err)
+	require.Zero(t, applied) // cap 已满
+}
+
+// --- clawback/thaw/bind regression (P0 mis-bucket, P1 lock order, P1 bind TOCTOU) ---
+
+func TestAffiliateRepository_ClawbackRebateForRefund_MaturedButUnthawedUsesFrozenBucket(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	txCtx := dbent.NewTxContext(ctx, tx)
+	client := tx.Client()
+	repo := NewAffiliateRepository(client, integrationDB)
+
+	inviter := mustCreateAffiliateWithdrawUser(t, client, "claw-matured")
+	invitee := mustCreateAffiliateWithdrawUser(t, client, "claw-matured-buyer")
+	orderID := mustCreateClawbackOrder(t, txCtx, client, invitee.ID, 100)
+	// Production shape before lazy thaw: 20 still sits in aff_frozen_quota while
+	// frozen_until has already passed. Clawback must debit the FROZEN bucket.
+	mustSeedAffiliateQuota(t, txCtx, client, inviter.ID, 0, 20, 20)
+	_, err := client.ExecContext(txCtx, `
+INSERT INTO user_affiliate_ledger (user_id, action, amount, source_user_id, source_order_id, frozen_until, created_at, updated_at)
+VALUES ($1, 'accrue', 20, $2, $3, NOW() - INTERVAL '1 hour', NOW(), NOW())`, inviter.ID, invitee.ID, orderID)
+	require.NoError(t, err)
+
+	total, _, err := repo.ClawbackRebateForRefund(txCtx, orderID, 100, 100)
+	require.NoError(t, err)
+	require.InDelta(t, 20, total, 1e-9)
+	require.InDelta(t, 0, querySingleFloat(t, txCtx, client, "SELECT aff_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	require.InDelta(t, 0, querySingleFloat(t, txCtx, client, "SELECT aff_frozen_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+
+	thawed, err := repo.ThawFrozenQuota(txCtx, inviter.ID)
+	require.NoError(t, err)
+	require.InDelta(t, 0, thawed, 1e-9) // net already clawed: thaw moves nothing
+}
+
+func TestAffiliateRepository_ClawbackAndThaw_ConcurrentNoDeadlock(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := NewAffiliateRepository(client, integrationDB)
+	inviter := mustCreateCommittedAffiliateWithdrawUser(t, "dl-inviter", 0, 0, 0)
+	invitee := mustCreateCommittedAffiliateWithdrawUser(t, "dl-buyer", 0, 0, 0)
+
+	const orders = 8
+	orderIDs := make([]int64, orders)
+	for i := range orderIDs {
+		orderIDs[i] = mustCreateClawbackOrder(t, ctx, client, invitee.ID, 100)
+		_, err := client.ExecContext(ctx, `
+UPDATE user_affiliates SET aff_frozen_quota = aff_frozen_quota + 20, aff_history_quota = aff_history_quota + 20, updated_at = NOW() WHERE user_id = $1`, inviter.ID)
+		require.NoError(t, err)
+		_, err = client.ExecContext(ctx, `
+INSERT INTO user_affiliate_ledger (user_id, action, amount, source_user_id, source_order_id, frozen_until, created_at, updated_at)
+VALUES ($1, 'accrue', 20, $2, $3, NOW() - INTERVAL '1 hour', NOW(), NOW())`, inviter.ID, invitee.ID, orderIDs[i])
+		require.NoError(t, err)
+	}
+
+	var thawErr, clawErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if _, e := repo.ThawFrozenQuota(ctx, inviter.ID); e != nil {
+				thawErr = e
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for _, oid := range orderIDs {
+			if _, _, e := repo.ClawbackRebateForRefund(ctx, oid, 100, 100); e != nil {
+				clawErr = e
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	require.NoError(t, thawErr)
+	require.NoError(t, clawErr) // deadlock would surface as an error, not hang or half-state
+
+	require.InDelta(t, 0, querySingleFloat(t, ctx, client, "SELECT aff_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	require.InDelta(t, 0, querySingleFloat(t, ctx, client, "SELECT aff_frozen_quota FROM user_affiliates WHERE user_id=$1", inviter.ID), 1e-9)
+	require.Equal(t, orders, querySingleInt(t, ctx, client,
+		"SELECT COUNT(*) FROM user_affiliate_ledger WHERE action='rebate_clawback' AND user_id=$1", inviter.ID))
+}
+
+func queryAffiliateInviter(t *testing.T, ctx context.Context, client *dbent.Client, userID int64) *int64 {
+	t.Helper()
+	rows, err := client.QueryContext(ctx, "SELECT inviter_id FROM user_affiliates WHERE user_id = $1", userID)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	require.True(t, rows.Next())
+	var value sql.NullInt64
+	require.NoError(t, rows.Scan(&value))
+	if !value.Valid || value.Int64 <= 0 {
+		return nil
+	}
+	id := value.Int64
+	return &id
+}
+
+func TestAffiliateRepository_BindInviter_ConcurrentMutualNeverFormsCycle(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := NewAffiliateRepository(client, integrationDB)
+	a := mustCreateCommittedAffiliateWithdrawUser(t, "cycle-a", 0, 0, 0)
+	b := mustCreateCommittedAffiliateWithdrawUser(t, "cycle-b", 0, 0, 0)
+
+	var errA, errB error
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Add(2)
+	go func() { defer wg.Done(); <-start; _, errA = repo.BindInviter(ctx, a.ID, b.ID) }()
+	go func() { defer wg.Done(); <-start; _, errB = repo.BindInviter(ctx, b.ID, a.ID) }()
+	close(start)
+	wg.Wait()
+
+	binds := 0
+	if queryAffiliateInviter(t, ctx, client, a.ID) != nil {
+		binds++
+	}
+	if queryAffiliateInviter(t, ctx, client, b.ID) != nil {
+		binds++
+	}
+	require.LessOrEqual(t, binds, 1) // advisory pair lock serializes; second edge must be rejected
+	if binds == 1 {
+		require.False(t, errA != nil && errB != nil, "exactly one bind may fail")
+		rejected := errA
+		if rejected == nil {
+			rejected = errB
+		}
+		require.ErrorIs(t, rejected, service.ErrAffiliateCycleDetected)
+	}
+}
+
+func TestAffiliateRepository_BindInviter_DeepChainBeyondCapRejected(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := NewAffiliateRepository(client, integrationDB)
+
+	users := make([]int64, 0, service.AffiliateBindMaxChainDepth+4)
+	for i := 0; i < service.AffiliateBindMaxChainDepth+3; i++ {
+		u := mustCreateCommittedAffiliateWithdrawUser(t, fmt.Sprintf("deep-%d", i), 0, 0, 0)
+		users = append(users, u.ID)
+	}
+	for i := 1; i < len(users)-1; i++ {
+		_, err := client.ExecContext(ctx, "UPDATE user_affiliates SET inviter_id = $1 WHERE user_id = $2", users[i-1], users[i])
+		require.NoError(t, err)
+	}
+	tail := users[len(users)-1]
+	head := users[len(users)-2] // binding the fresh node under a >cap-deep chain
+
+	_, err := repo.BindInviter(ctx, tail, head)
+	require.ErrorIs(t, err, service.ErrAffiliateCycleDetected)
+	require.Nil(t, queryAffiliateInviter(t, ctx, client, tail)) // rejected, never bound
 }
