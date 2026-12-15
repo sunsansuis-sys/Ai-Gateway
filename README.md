@@ -1,3 +1,13 @@
+# AI Gateway
+
+Based on [Wei-Shaw/Sub2API](https://github.com/Wei-Shaw/sub2api). This repository extends the Go gateway with adaptive concurrency, prefix-aware routing, failover recovery, rebate reconciliation and Go call-graph analysis for issue triage.
+
+**[二次开发说明与本地验收数据](docs/ai-gateway.md)** · [中文文档](README_CN.md) · [License](LICENSE)
+
+The upstream documentation follows. Its release links and installation scripts refer to upstream builds. Build from this checkout to run the changes described above.
+
+---
+
 <div align="center">
 
 <img src="assets/logo.svg" alt="Sub2API Logo" width="128" />

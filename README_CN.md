@@ -1,3 +1,13 @@
+# AI Gateway
+
+本项目基于 [Wei-Shaw/Sub2API](https://github.com/Wei-Shaw/sub2api) 二次开发，重点改进账号并发调度、前缀亲和路由、故障恢复、返利对账和 Issue 巡检。
+
+**[查看改动、代码入口与本地验收结果](docs/ai-gateway.md)** · [开源许可证](LICENSE)
+
+下方保留上游项目文档，其中的发行版和安装脚本指向上游版本。体验本仓库改动时，请从本仓库源码构建。
+
+---
+
 <div align="center">
 
 <img src="assets/logo.svg" alt="Sub2API Logo" width="128" />
