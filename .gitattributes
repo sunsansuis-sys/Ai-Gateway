@@ -20,3 +20,6 @@ backend/migrations/*.sql text eol=lf
 
 # Dockerfile
 Dockerfile text eol=lf
+
+# SSE fixtures are hashed byte-for-byte and end in an empty event delimiter.
+backend/internal/service/testdata/sse_real_deepseek/*.sse -text whitespace=-blank-at-eof

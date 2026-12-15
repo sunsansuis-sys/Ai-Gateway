@@ -34,7 +34,7 @@ def probe(arm, family, repeat, key):
                 record['gateway_error_code']=code if code in ('gateway_queue_full','gateway_concurrency_limit','gateway_wait_timeout') else 'other'
                 message=str(error.get('message','')).lower()
                 record['rejection_category']=next((label for token,label in [('pending','queue_full'),('concurrency','concurrency'),('rate limit','rate_limit'),('available','no_available')] if token in message),'other')
-            except (ValueError,AttributeError): record['rejection_category']='unparsed' 
+            except (ValueError,AttributeError): record['rejection_category']='unparsed'
         else:
             # Chat SSE contains one JSON data line per event. Comments and role-only
             # frames do not count as first text. Missing usage is never replaced by zero.

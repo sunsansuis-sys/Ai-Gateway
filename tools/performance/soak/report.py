@@ -175,4 +175,3 @@ def render(path):
 
 if __name__ == '__main__':
     print(render(Path(sys.argv[1])))
-

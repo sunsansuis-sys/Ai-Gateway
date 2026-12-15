@@ -42,4 +42,3 @@ resources 预热 5 分钟，按每秒 2 次请求运行 8 小时，再空载 15 
 - `resources.jsonl` 约每分钟记录网关和存储资源。`run.json` 有进程、容器标识、对账及清理结果。
 - 在本次结果目录中创建空文件 `STOP` 可提前终止。失去交流电、心跳失联、空间或资源不足、错误过多也会中止。正常退出只清理本次创建且归属标签匹配的容器与网络。
 - `report.md` 和 `verdict.json` 给出判定。可用 `python.exe -B tools/performance/soak/report.py <结果目录>` 从保存的证据重新生成。验收门槛见 report.py，为本地实验设置。
-

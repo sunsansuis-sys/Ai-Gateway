@@ -325,4 +325,3 @@ finally:
     print('PASS' if verdict == '通过' else 'CHECK REPORT', flush=True)
     if verdict != '通过':
         raise SystemExit(1)
-
